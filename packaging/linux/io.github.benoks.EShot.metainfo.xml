@@ -33,12 +33,8 @@
   </categories>
   <screenshots>
     <screenshot type="default">
-      <caption>Region selection with the annotation toolbar and Quick Settings on Linux</caption>
-      <image>https://raw.githubusercontent.com/Benoks/EShot/main/docs/images/eshot-linux.png</image>
-    </screenshot>
-    <screenshot>
-      <caption>The same capture overlay on Windows</caption>
-      <image>https://raw.githubusercontent.com/Benoks/EShot/main/docs/images/eshot-windows.png</image>
+      <caption>Region selection with the annotation toolbar and Quick Settings</caption>
+      <image>https://raw.githubusercontent.com/Benoks/EShot/main/docs/images/eshot.png</image>
     </screenshot>
   </screenshots>
   <url type="homepage">https://github.com/Benoks/EShot</url>
