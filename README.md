@@ -36,12 +36,14 @@ EShot keeps the complete screenshot workflow in one compact tray application: se
 - Region and monitor capture with multi-monitor and high-DPI handling, plus window selection capture on Windows and KDE Plasma
 - Compact selection overlay with configurable actions and shortcuts
 - Pen, arrow, line, rectangle, ellipse, text, highlighter, smooth blur, pixelate, counter, eraser, and eyedropper tools
-- Resize and rotate selected text and shapes directly on the canvas
+- Resize and rotate selected text and shapes directly on the canvas, with handles on shapes, lines and arrows
+- `Shift` snaps lines and arrows to 45°, `Alt` draws from the centre, `Ctrl+D` duplicates, and rectangles and ellipses can be filled
 - Hold `Shift` while drawing with the highlighter to lock it to the nearest axis
 - Undo/redo, selection locking, color controls, and configurable toolbar visibility
+- Right-click steps back one level, and the previously active window gets the focus back after a capture
 - Tesseract OCR with selectable language packs, copy, retry, and one-click Google Translate handoff
 - Google Lens or Yandex Images visual search for the selected region
-- Screenshot uploads to Catbox, Uguu (3 hours), TmpFiles.org (1 hour), temp.sh (3 days), Allwebs, Google Drive, and Yandex Disk
+- One-step screenshot uploads to Catbox, Uguu (3 hours), TmpFiles.org (1 hour), temp.sh (3 days), Allwebs, Google Drive, and Yandex Disk, with the link copied and an upload history
 - Always-on-top pinned captures
 - Selected-region GIF recording
 - MP4 recording with configurable FPS, quality, duration, desktop audio, and microphone audio
