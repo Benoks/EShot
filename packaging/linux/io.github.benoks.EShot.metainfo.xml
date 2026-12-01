@@ -40,6 +40,11 @@
   <url type="homepage">https://github.com/Benoks/EShot</url>
   <url type="bugtracker">https://github.com/Benoks/EShot/issues</url>
   <releases>
+    <release version="5.0.1" date="2026-12-01">
+      <description>
+        <p>Fixes Wayland recording at fractional display scales and blurry screenshots at fractional scales on KDE Plasma.</p>
+      </description>
+    </release>
     <release version="5.0.0" date="2026-11-28">
       <description>
         <p>A new warm charcoal design for the capture overlay and windows, a one-row recording bar, search in Settings, start at login in the first-run wizard, resizable shapes and more annotation shortcuts, one-step uploads with a history, faster drawing on large screens, and many fixes.</p>

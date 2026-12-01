@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(EShot VERSION 5.0.0 LANGUAGES CXX)
+project(EShot VERSION 5.0.1 LANGUAGES CXX)
 
 include(CTest)
 
