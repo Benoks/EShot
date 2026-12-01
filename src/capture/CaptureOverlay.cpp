@@ -2800,8 +2800,14 @@ bool CaptureOverlay::captureNativeScreenImages(const QRect &logicalRect, const Q
         QPixmap grab = LinuxPortalScreenshot::grabScreen(screen, this);
         if (grab.isNull())
             return false;
-        const qreal grabScale = grab.devicePixelRatio();
         QImage image = grab.toImage();
+        // Pixels per Qt unit on this screen. KWin's own scale is wrong for
+        // X11 apps that scale themselves: they already see the screen in
+        // pixels, so a 165% screen would be enlarged a second time.
+        const QRect geometry = screen->geometry();
+        const qreal grabScale = geometry.width() > 0
+            ? image.width() / static_cast<qreal>(geometry.width())
+            : grab.devicePixelRatio();
         // Drop the pixmap first: while it shares the buffer, changing the
         // ratio would deep-copy the whole screen.
         grab = QPixmap();
