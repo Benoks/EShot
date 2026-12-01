@@ -9,6 +9,7 @@
 #include <QStandardPaths>
 #include <QThreadPool>
 
+#include <cmath>
 #include <mutex>
 
 QString pipeWireSourcePath(uint nodeId, quint64 pipewireSerial, bool targetObjectSupported)
@@ -16,6 +17,30 @@ QString pipeWireSourcePath(uint nodeId, quint64 pipewireSerial, bool targetObjec
     if (pipewireSerial > 0 && (targetObjectSupported || nodeId == 0))
         return QStringLiteral("target-object=%1").arg(pipewireSerial);
     return nodeId > 0 ? QStringLiteral("path=%1").arg(nodeId) : QString();
+}
+
+namespace {
+// The real scale behind a logical -> physical rect mapping. The physical
+// rect was rounded, so the plain ratio is a little off (2561 / 1707 for a
+// 1.5 scale); desktops offer scales in 5% steps, so snap to the step that
+// still rounds to the same physical size.
+qreal displayScale(int logical, int physical)
+{
+    const qreal ratio = physical / static_cast<qreal>(logical);
+    const qreal snapped = qRound(ratio * 20.0) / 20.0;
+    return qRound(logical * snapped) == physical ? snapped : ratio;
+}
+
+// Smallest frame size the compositor can be sending. It rounds its own
+// logical size from the pixel size, so a fractional scale leaves the pixel
+// size uncertain by one (1707 x 1.5 = 2560.5 is really 2560).
+int minimumStreamPixels(int logical, qreal scale)
+{
+    const qreal exact = logical * scale;
+    if (qFuzzyCompare(exact, qRound(exact) * 1.0))
+        return qRound(exact);
+    return static_cast<int>(std::ceil(exact - scale / 2.0 - 1e-9));
+}
 }
 
 PortalCropGeometry portalCropGeometry(const QRect &captureRect,
@@ -29,17 +54,26 @@ PortalCropGeometry portalCropGeometry(const QRect &captureRect,
         return geometry;
 
     QSize sourcePixelSize;
+    QSize regionSize = captureRect.size();
     if (displayRect.isValid() && streamDisplaySize.isValid()) {
         const QRect streamDisplayRect(streamPosition, streamDisplaySize);
         if (!streamDisplayRect.contains(displayRect))
             return geometry;
 
-        const qreal scaleX = captureRect.width() / static_cast<qreal>(displayRect.width());
-        const qreal scaleY = captureRect.height() / static_cast<qreal>(displayRect.height());
-        sourcePixelSize = QSize(qRound(streamDisplaySize.width() * scaleX),
-                                qRound(streamDisplaySize.height() * scaleY));
+        const qreal scaleX = displayScale(displayRect.width(), captureRect.width());
+        const qreal scaleY = displayScale(displayRect.height(), captureRect.height());
+        sourcePixelSize = QSize(minimumStreamPixels(streamDisplaySize.width(), scaleX),
+                                minimumStreamPixels(streamDisplaySize.height(), scaleY));
         geometry.left = qRound((displayRect.x() - streamPosition.x()) * scaleX);
         geometry.top = qRound((displayRect.y() - streamPosition.y()) * scaleY);
+        // A region that reaches the screen edge was rounded up past the
+        // real frame by a pixel or two; keep it inside.
+        const int overflowX = geometry.left + regionSize.width() - sourcePixelSize.width();
+        const int overflowY = geometry.top + regionSize.height() - sourcePixelSize.height();
+        if (overflowX > 0 && overflowX <= 2)
+            regionSize.rwidth() -= overflowX;
+        if (overflowY > 0 && overflowY <= 2)
+            regionSize.rheight() -= overflowY;
     } else {
         sourcePixelSize = streamDisplaySize.isValid() ? streamDisplaySize : captureRect.size();
         geometry.left = captureRect.x() - streamPosition.x();
@@ -47,13 +81,13 @@ PortalCropGeometry portalCropGeometry(const QRect &captureRect,
     }
 
     if (geometry.left < 0 || geometry.top < 0
-        || geometry.left + captureRect.width() > sourcePixelSize.width()
-        || geometry.top + captureRect.height() > sourcePixelSize.height()) {
+        || geometry.left + regionSize.width() > sourcePixelSize.width()
+        || geometry.top + regionSize.height() > sourcePixelSize.height()) {
         return {};
     }
 
-    int cropWidth = captureRect.width();
-    int cropHeight = captureRect.height();
+    int cropWidth = regionSize.width();
+    int cropHeight = regionSize.height();
     geometry.right = sourcePixelSize.width() - geometry.left - cropWidth;
     geometry.bottom = sourcePixelSize.height() - geometry.top - cropHeight;
     // H.264 needs even dimensions. Grow an odd crop by one source pixel (or
@@ -81,8 +115,8 @@ PortalCropGeometry portalCropGeometry(const QRect &captureRect,
         return {};
     geometry.cropSize = QSize(cropWidth, cropHeight);
 
-    const bool downscale = requestedOutputSize.width() < captureRect.width()
-        || requestedOutputSize.height() < captureRect.height();
+    const bool downscale = requestedOutputSize.width() < regionSize.width()
+        || requestedOutputSize.height() < regionSize.height();
     geometry.outputSize = downscale
         ? evenRecordingSize(QSize(qMin(requestedOutputSize.width(), cropWidth),
                                   qMin(requestedOutputSize.height(), cropHeight)))
@@ -90,6 +124,29 @@ PortalCropGeometry portalCropGeometry(const QRect &captureRect,
     geometry.needsScale = geometry.outputSize != geometry.cropSize;
     geometry.valid = geometry.outputSize.isValid();
     return geometry;
+}
+
+PortalCropGeometry portalScreenCropGeometry(const QRect &captureRect,
+                                            const QRect &displayRect,
+                                            const QRect &screenGeometry,
+                                            const QPoint &streamPosition,
+                                            const QSize &streamSize,
+                                            const QSize &requestedOutputSize)
+{
+    const bool qtSeesPixels = screenGeometry.isValid() && streamSize.isValid()
+        && screenGeometry.size() != streamSize
+        && captureRect.size() == displayRect.size()
+        && screenGeometry.contains(displayRect.center())
+        // Same shape, so the stream really is this screen.
+        && qAbs(qint64(screenGeometry.width()) * streamSize.height()
+                - qint64(screenGeometry.height()) * streamSize.width())
+            <= qint64(screenGeometry.width()) * streamSize.height() / 100;
+    if (!qtSeesPixels) {
+        return portalCropGeometry(captureRect, displayRect, streamPosition, streamSize,
+                                  requestedOutputSize);
+    }
+    return portalCropGeometry(captureRect.translated(-screenGeometry.topLeft()), QRect(),
+                              QPoint(0, 0), screenGeometry.size(), requestedOutputSize);
 }
 
 QSize evenRecordingSize(const QSize &size)
@@ -803,11 +860,18 @@ QStringList portalVideoBranchArguments(const PortalVideoPipelineOptions &options
     if (props.supports(QStringLiteral("videorate"), QStringLiteral("skip-to-first")))
         args << QStringLiteral("skip-to-first=true");
     args << QStringLiteral("!")
+         // Right and bottom are cropped to whatever is left of the frame
+         // (-1), so the frame size is never pinned: at a fractional scale the
+         // compositor's frame can be a pixel off our estimate, and a pinned
+         // size makes pipewiresrc fail with "no more input formats".
          << QStringLiteral("videocrop")
          << QStringLiteral("left=%1").arg(crop.left)
-         << QStringLiteral("right=%1").arg(crop.right)
+         << QStringLiteral("right=-1")
          << QStringLiteral("top=%1").arg(crop.top)
-         << QStringLiteral("bottom=%1").arg(crop.bottom)
+         << QStringLiteral("bottom=-1")
+         << QStringLiteral("!")
+         << QStringLiteral("video/x-raw(ANY),width=%1,height=%2")
+                .arg(crop.cropSize.width()).arg(crop.cropSize.height())
          << QStringLiteral("!")
          << gstH264EncoderInputArguments(encoder, fps, crop.outputSize, crop.needsScale,
                                          options.losslessIntermediate)

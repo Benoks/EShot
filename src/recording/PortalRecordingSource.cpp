@@ -5,6 +5,16 @@
 #include <QGuiApplication>
 #include <QScreen>
 
+PortalCropGeometry portalStreamCropGeometry(const QRect &captureRect,
+                                            const QRect &displayRect,
+                                            const LinuxPortalScreenCast::Stream &stream,
+                                            const QSize &requestedOutputSize)
+{
+    QScreen *screen = displayRect.isValid() ? QGuiApplication::screenAt(displayRect.center()) : nullptr;
+    return portalScreenCropGeometry(captureRect, displayRect, screen ? screen->geometry() : QRect(),
+                                    stream.position, stream.size, requestedOutputSize);
+}
+
 LinuxPortalScreenCast::Stream selectPortalRecordingStream(const QRect &captureRect,
                                                           const QRect &displayRect,
                                                           QString *error)
@@ -33,15 +43,13 @@ LinuxPortalScreenCast::Stream selectPortalRecordingStream(const QRect &captureRe
 
     // Only the region check matters here; the recorders compute their own
     // output size when they build the pipeline.
-    bool covered = portalCropGeometry(captureRect, displayRect, stream.position,
-                                      stream.size, captureRect.size()).valid;
+    bool covered = portalStreamCropGeometry(captureRect, displayRect, stream, captureRect.size()).valid;
     if (!covered && stream.usedRestoreToken) {
         LinuxPortalScreenCast::closeSession(stream.sessionHandle);
         LinuxPortalScreenCast::clearRestoreToken(persistenceId);
         stream = LinuxPortalScreenCast::selectStream(nullptr, 120000, persistenceId);
         covered = stream.isValid()
-            && portalCropGeometry(captureRect, displayRect, stream.position,
-                                  stream.size, captureRect.size()).valid;
+            && portalStreamCropGeometry(captureRect, displayRect, stream, captureRect.size()).valid;
     }
     if (!stream.isValid() && stream.canceled)
         return fail(portalCanceledReason());

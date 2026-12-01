@@ -34,6 +34,16 @@ PortalCropGeometry portalCropGeometry(const QRect &captureRect,
                                       const QPoint &streamPosition,
                                       const QSize &streamDisplaySize,
                                       const QSize &requestedOutputSize);
+// portalCropGeometry for the stream of the screen the selection is on. X11
+// apps that scale themselves see that screen in pixels (1920 wide at 165%)
+// while the stream position and size are logical (1164): the selection is
+// then cropped straight from its pixels instead of through the scale.
+PortalCropGeometry portalScreenCropGeometry(const QRect &captureRect,
+                                            const QRect &displayRect,
+                                            const QRect &screenGeometry,
+                                            const QPoint &streamPosition,
+                                            const QSize &streamSize,
+                                            const QSize &requestedOutputSize);
 QSize evenRecordingSize(const QSize &size);
 QString preferredGstAacEncoder(const QStringList &availableElements);
 // x264enc, or openh264enc when x264enc is not installed; empty when neither.

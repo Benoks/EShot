@@ -2,6 +2,7 @@
 #define PORTALRECORDINGSOURCE_H
 
 #include "core/LinuxPortalScreenCast.h"
+#include "LinuxRecordingSupport.h"
 
 #include <QRect>
 #include <QString>
@@ -15,5 +16,11 @@
 LinuxPortalScreenCast::Stream selectPortalRecordingStream(const QRect &captureRect,
                                                           const QRect &displayRect,
                                                           QString *error);
+
+// portalScreenCropGeometry with the screen the selection is on.
+PortalCropGeometry portalStreamCropGeometry(const QRect &captureRect,
+                                            const QRect &displayRect,
+                                            const LinuxPortalScreenCast::Stream &stream,
+                                            const QSize &requestedOutputSize);
 
 #endif

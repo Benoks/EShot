@@ -40,6 +40,77 @@ private slots:
         QVERIFY(!crop.needsScale);
     }
 
+    void fitsAFullScreenRegionAtAFractionalScale()
+    {
+        // 2560x1600 at 150%: the portal reports 1707x1067 and the selection
+        // rounds to 2561x1601, one pixel more than KWin sends (issue #48).
+        const PortalCropGeometry full = portalCropGeometry(
+            QRect(0, 0, 2561, 1601), QRect(0, 0, 1707, 1067),
+            QPoint(0, 0), QSize(1707, 1067), QSize(2561, 1601));
+        QVERIFY(full.valid);
+        QCOMPARE(full.left, 0);
+        QCOMPARE(full.top, 0);
+        QCOMPARE(full.cropSize, QSize(2560, 1600));
+        QCOMPARE(full.outputSize, QSize(2560, 1600));
+
+        const PortalCropGeometry small = portalCropGeometry(
+            QRect(150, 75, 755, 431), QRect(100, 50, 503, 287),
+            QPoint(0, 0), QSize(1707, 1067), QSize(755, 431));
+        QVERIFY(small.valid);
+        QCOMPARE(small.left, 150);
+        QCOMPARE(small.top, 75);
+        QCOMPARE(small.cropSize, QSize(756, 432));
+        QVERIFY(small.left + small.cropSize.width() <= 2560);
+        QVERIFY(small.top + small.cropSize.height() <= 1600);
+
+        // Touching the bottom-right corner stays inside the real frame.
+        const PortalCropGeometry corner = portalCropGeometry(
+            QRect(1500, 900, 1061, 701), QRect(1000, 600, 707, 467),
+            QPoint(0, 0), QSize(1707, 1067), QSize(1061, 701));
+        QVERIFY(corner.valid);
+        QVERIFY(corner.left + corner.cropSize.width() <= 2560);
+        QVERIFY(corner.top + corner.cropSize.height() <= 1600);
+    }
+
+    void cropsFromPixelsWhenQtSeesTheScreenInPixels()
+    {
+        // X11 apps that scale themselves see a 165% screen as 1920x1080
+        // while the portal stream is 1164x655 logical.
+        const QRect screen(0, 0, 1920, 1080);
+        const PortalCropGeometry full = portalScreenCropGeometry(
+            screen, screen, screen, QPoint(0, 0), QSize(1164, 655), screen.size());
+        QVERIFY(full.valid);
+        QCOMPARE(full.left, 0);
+        QCOMPARE(full.top, 0);
+        QCOMPARE(full.cropSize, QSize(1920, 1080));
+
+        const QRect region(400, 300, 640, 360);
+        const PortalCropGeometry part = portalScreenCropGeometry(
+            region, region, screen, QPoint(0, 0), QSize(1164, 655), region.size());
+        QVERIFY(part.valid);
+        QCOMPARE(part.left, 400);
+        QCOMPARE(part.top, 300);
+        QCOMPARE(part.cropSize, QSize(640, 360));
+
+        // A second screen keeps its own pixel offsets.
+        const QRect right(1920, 0, 1920, 1080);
+        const PortalCropGeometry second = portalScreenCropGeometry(
+            QRect(2020, 50, 300, 200), QRect(2020, 50, 300, 200), right,
+            QPoint(1164, 0), QSize(1164, 655), QSize(300, 200));
+        QVERIFY(second.valid);
+        QCOMPARE(second.left, 100);
+        QCOMPARE(second.top, 50);
+
+        // A stream of another shape is another screen: no pixel shortcut.
+        QVERIFY(!portalScreenCropGeometry(region, region, screen, QPoint(0, 0),
+                                          QSize(1000, 1000), region.size()).valid);
+        // Qt and the stream agree (scaled by the system): the scale path.
+        const PortalCropGeometry same = portalScreenCropGeometry(
+            region, region, screen, QPoint(0, 0), QSize(1920, 1080), region.size());
+        QVERIFY(same.valid);
+        QCOMPARE(same.left, 400);
+    }
+
     void growsAnOddCropInsteadOfRescalingIt()
     {
         const PortalCropGeometry crop = portalCropGeometry(
@@ -354,7 +425,12 @@ private slots:
         QVERIFY(!args.contains(QStringLiteral("drop-only=true")));
         QCOMPARE(args.at(rate + 1), QStringLiteral("skip-to-first=true"));
         QVERIFY(!args.contains(QStringLiteral("videoscale")));
-        QVERIFY(args.contains(QStringLiteral("right=%1").arg(1920 - 10 - 642)));
+        // Right and bottom follow the real frame, so its size is never pinned.
+        QVERIFY(args.contains(QStringLiteral("left=10")));
+        QVERIFY(args.contains(QStringLiteral("right=-1")));
+        QVERIFY(args.contains(QStringLiteral("bottom=-1")));
+        QCOMPARE(args.at(args.indexOf(QStringLiteral("bottom=-1")) + 2),
+                 QStringLiteral("video/x-raw(ANY),width=642,height=480"));
         QVERIFY(args.contains(QStringLiteral("video/x-raw,format=I420,width=642,height=480,framerate=30/1")));
         QVERIFY(!args.contains(QStringLiteral("tune=zerolatency")));
         QCOMPARE(args.last(), QStringLiteral("h264parse"));

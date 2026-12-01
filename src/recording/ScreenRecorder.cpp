@@ -831,8 +831,7 @@ bool ScreenRecorder::startWaylandPortalRecording(const QRect &captureRect)
 
     // Record the region at full size; the GIF conversion scales it down
     // with lanczos once, instead of a lower quality scale per frame here.
-    const PortalCropGeometry crop = portalCropGeometry(
-        captureRect, m_displayRect, stream.position, stream.size, captureRect.size());
+    const PortalCropGeometry crop = portalStreamCropGeometry(captureRect, m_displayRect, stream, captureRect.size());
     if (!crop.valid) {
         LinuxPortalScreenCast::closeSession(stream.sessionHandle);
         emit recordingFailed(QStringLiteral("Wayland recording source does not contain the selected region"));
