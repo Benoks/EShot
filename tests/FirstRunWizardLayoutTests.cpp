@@ -94,6 +94,43 @@ private slots:
         QVERIFY(!autoStartBox(wizard)->isChecked());
     }
 
+    void loginStartFollowsAppImageIntegrationUntilChosen()
+    {
+#ifdef Q_OS_LINUX
+        QSettings settings("EShot", "EShot");
+        const QVariant integration = settings.value("linuxSetupAppImageIntegration");
+        const QByteArray appImage = qgetenv("APPIMAGE");
+        const auto restore = qScopeGuard([&] {
+            if (integration.isValid()) settings.setValue("linuxSetupAppImageIntegration", integration);
+            else settings.remove("linuxSetupAppImageIntegration");
+            if (appImage.isEmpty()) qunsetenv("APPIMAGE");
+            else qputenv("APPIMAGE", appImage);
+        });
+        settings.remove("linuxSetupAppImageIntegration");
+        qputenv("APPIMAGE", "/home/user/Downloads/EShot-x86_64.AppImage");
+        TranslationManager::setLanguage(TranslationManager::English, false);
+        FirstRunWizard wizard;
+        QCheckBox *autoStart = nullptr;
+        QCheckBox *integrate = nullptr;
+        for (QCheckBox *check : wizard.findChildren<QCheckBox *>()) {
+            if (check->text() == TranslationManager::tr("wizardAutoStart")) autoStart = check;
+            if (check->text() == TranslationManager::tr("linuxFeatureAppMenu")) integrate = check;
+        }
+        QVERIFY(autoStart && integrate);
+        QVERIFY(integrate->isChecked());
+        QVERIFY(autoStart->isChecked());
+        integrate->setChecked(false);
+        QVERIFY(!autoStart->isChecked());
+        integrate->setChecked(true);
+        QVERIFY(autoStart->isChecked());
+        // Once the user picks it, integration no longer changes it.
+        autoStart->click();
+        integrate->setChecked(false);
+        integrate->setChecked(true);
+        QVERIFY(!autoStart->isChecked());
+#endif
+    }
+
     void systemLanguageFollowsTheLocale()
     {
         QCOMPARE(TranslationManager::languageForLocale(QLocale(QLocale::Turkish)), TranslationManager::Turkish);

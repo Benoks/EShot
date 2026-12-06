@@ -63,6 +63,7 @@ private:
     QPushButton *m_printScreenFixButton = nullptr;
     QLineEdit *m_savePathEdit = nullptr;
     QCheckBox *m_autoStartCheck = nullptr;
+    bool m_autoStartChosen = false;
     QRadioButton *m_lightshotSelectionRadio = nullptr;
     QRadioButton *m_lockedSelectionRadio = nullptr;
 #ifdef Q_OS_LINUX

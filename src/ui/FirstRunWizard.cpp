@@ -339,6 +339,15 @@ void FirstRunWizard::setupUi()
         qEnvironmentVariable("APPIMAGE"));
     m_linuxAppImageIntegrationCheck->setVisible(offerAppImageIntegration);
     m_linuxAppImageIntegrationCheck->setChecked(offerAppImageIntegration);
+    if (offerAppImageIntegration) {
+        // A portable AppImage that is not integrated should leave nothing
+        // behind, so login start follows integration until the user picks it.
+        connect(m_autoStartCheck, &QCheckBox::clicked, this, [this] { m_autoStartChosen = true; });
+        connect(m_linuxAppImageIntegrationCheck, &QCheckBox::toggled, this, [this](bool integrate) {
+            if (!m_autoStartChosen)
+                m_autoStartCheck->setChecked(integrate);
+        });
+    }
     depsLayout->addWidget(m_linuxFfmpegCheck); depsLayout->addWidget(m_linuxOcrCheck); depsLayout->addWidget(m_linuxDesktopCheck); depsLayout->addWidget(m_linuxAppImageIntegrationCheck);
     QGridLayout *languages = new QGridLayout();
     const auto names = ocrLanguageDisplayNames();
@@ -411,7 +420,9 @@ void FirstRunWizard::loadDefaults()
     m_savePathEdit->setText(s.value("savePath", defaultPath).toString());
     // Setup records its "Auto-start" task (unchecked means the user said no);
     // a portable copy or a Linux AppImage starts with the box checked.
-    m_autoStartCheck->setChecked(SettingsDialog::isAutoStartEnabled()
+    // An entry that already exists was chosen before; never drop it here.
+    m_autoStartChosen = SettingsDialog::isAutoStartEnabled();
+    m_autoStartCheck->setChecked(m_autoStartChosen
                                  || s.value("installerAutoStart", true).toBool());
     const bool locked = s.value("autoLockSelection", false).toBool();
     m_lockedSelectionRadio->setChecked(locked);
