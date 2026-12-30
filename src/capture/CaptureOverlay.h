@@ -7,6 +7,8 @@
 #include <QImage>
 #include <QPoint>
 #include <QRect>
+#include <QSharedPointer>
+#include <QTemporaryFile>
 #include <QTimer>
 #include <QElapsedTimer>
 #include <QList>
@@ -26,6 +28,7 @@ class QPainter;
 class QAbstractButton;
 class QToolButton;
 
+#include "CaptureInteractionPolicy.h"
 #include "CaptureGeometry.h"
 #include "CaptureScreenImage.h"
 #include "WindowSnapPolicy.h"
@@ -42,6 +45,7 @@ using EShotNativeWindowHandle = HWND;
 using EShotNativeWindowHandle = void *;
 #endif
 
+class AnnotationTextEdit;
 class AnnotationToolbar;
 class QComboBox;
 class QFontComboBox;
@@ -66,7 +70,7 @@ class CaptureOverlay : public QWidget {
 public:
     explicit CaptureOverlay(QWidget *parent = nullptr);
     ~CaptureOverlay();
-    void startCapture();
+    void startCapture(const QString &savePath = {});
     void startWindowCapture();
     // Opens the overlay with the last copied/saved region already selected.
     void startLastRegionCapture();
@@ -76,6 +80,7 @@ public:
     void refreshUI();
     void prewarm();
     // True while a capture is delayed, grabbing the screen or on screen.
+    bool isVisualSearchActive() const { return !m_visualSearchImage.isNull(); }
     bool isCaptureActive() const;
     // A capture hotkey pressed again while the overlay is open: close it.
     // Ignored while the screenshot is still being taken.
@@ -103,6 +108,7 @@ protected:
     void mouseDoubleClickEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
+    void wheelEvent(QWheelEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
     void keyReleaseEvent(QKeyEvent *event) override;
     bool eventFilter(QObject *obj, QEvent *event) override;
@@ -117,7 +123,7 @@ private:
     void presentCapture();
     QPoint capturePositionFromGlobal(const QPoint &point) const;
     void startCaptureInternal(CaptureSelectionMode selectionMode, bool recordingMode,
-                              const QRect &preselectGlobal = QRect());
+                              const QRect &preselectGlobal = QRect(), const QString &savePath = {});
     // refreshTools: re-read the tool settings; off while the selection is dragged.
     void showToolbar(bool refreshTools = true);
     void hideToolbar();
@@ -130,7 +136,8 @@ private:
     QRect selectedDisplayRect() const;
     QRect monitorRectAt(const QPoint &pos) const;
     void selectMonitorAt(const QPoint &pos);
-    void completeSelection(const QRect &selectionRect);
+    bool allowsQuickCopyDrag() const;
+    void completeSelection(const QRect &selectionRect, bool copyOnRelease = false);
     void applyAutoSelectionLock();
     bool handleSelectionNudgeKey(QKeyEvent *event);
     QRegion visibleSelectionUiRegion() const;
@@ -154,6 +161,7 @@ private:
     bool handleAnnotationPress(const QPoint &pos, Qt::KeyboardModifiers modifiers);
     void beginEditExistingText(int index);
     void finishExistingTextEdit();
+    void setAnnotationTool(AnnotationEngine::Tool tool);
     void applyTextStyleToEngine(const AnnotationEngine::TextStyle &style);
     void refreshTextStyleButtons();
     void refreshTextPanelToolTips();
@@ -170,9 +178,9 @@ private:
     // Filename template parse
     QString resolveFilenamePattern(const QString &pattern) const;
     QString resolveWindowTitle() const;
-    // Saves to the screenshot folder with the file name pattern and emits
-    // captureSaved. useCliPath consumes a pending --save path.
-    bool saveScreenshotFile(const QPixmap &image, bool useCliPath, QString *error);
+    void rememberSelection();
+    bool saveScreenshotFile(const QPixmap &image, const QString &target, QString *error);
+    QString m_captureSavePath;
     // Target of the last failed saveScreenshotFile(), for the CFA hint.
     QString m_lastFailedSavePath;
 
@@ -184,6 +192,7 @@ private:
     QPoint m_selectionEnd;
     QRect m_selectionAnchorScreenRect;
     bool m_isSelecting;
+    SelectionDrag m_selectionDrag;
     bool m_selectionComplete;
     bool m_ignoreNextMouseRelease;
     QPoint m_moveOffset;
@@ -224,13 +233,15 @@ private:
     ImageUploader *m_googleLensUploader = nullptr;
     VisualSearchOperationState m_visualSearchOperations;
     VisualSearchUploadFallbackState m_visualSearchUploadFallbacks;
-    QString m_visualSearchImagePath;
+    QSharedPointer<QTemporaryFile> m_visualSearchImage;
 
     // Text editing — multi-line support
     QTextEdit *m_textFocusProxy = nullptr;
     QPointer<QWidget> m_managedOverlayEditor;
     bool m_managedOverlayEditorSelectAll = false;
-    QTextEdit *m_textEdit;
+    AnnotationTextEdit *m_textEdit;
+    QPoint m_textEditOrigin;
+    QColor m_colorBeforeTextTool;
     QPoint m_textEditPosition;
     QWidget *m_textEditPanel = nullptr;
     QToolButton *m_textMoveHandle = nullptr;
@@ -255,6 +266,7 @@ private:
     void cancelTextEdit();
     void beginTextEditAt(const QPoint &pos);
     void moveTextEditorTo(const QPoint &pos);
+    void updateTextEditorGeometry();
     void updateTextEditorStyle();
     void updateTextEditPanelPosition();
     void acquireTextKeyboardFocus();
@@ -275,12 +287,13 @@ private:
     void selectAnnotationTool(int toolId);
     void restoreAfterModalDialog();
     void startNextVisualSearchUpload(quint64 generation, VisualSearchProvider provider);
-    void clearVisualSearchUpload();
+    quint64 cancelVisualSearch();
 
     QPushButton *m_toolSettingsButton = nullptr;
     QWidget *m_toolSettingsDrawer = nullptr;
     QPropertyAnimation *m_toolSettingsAnimation = nullptr;
     QPropertyAnimation *m_toolSettingsButtonAnimation = nullptr;
+    int m_widthWheelDelta = 0;
     QSlider *m_quickPenWidthSlider = nullptr;
     QSlider *m_quickBlurSlider = nullptr;
     QCheckBox *m_quickShapeFillCheck = nullptr;
@@ -334,13 +347,12 @@ private:
     void loadRecordingDrawerValues();
     void loadRecordingCustomQualityValues();
     void saveRecordingCustomQualityValues();
+    void updateMicrophoneToolTip();
     void updateRecordingCustomQualityVisibility();
     void placeRecordingDrawer();
     void openRecordingSettings();
     void hideRecordingDrawer(bool restoreToolbar = true);
     void startRecordingFromDrawer();
-    void ensureAudioDevicesLoaded();
-    void populateAudioDeviceCombos();
 
     // Resize and move
     enum ResizeMode {
@@ -423,8 +435,6 @@ private:
     bool m_showCaptureHints;
     bool m_showHighlighterStraightHint = false;
     DebouncedSettingsWriter *m_settingsWriter = nullptr;
-    bool m_audioDevicesLoaded = false;
-    QList<QPair<QString, QString>> m_cachedMicrophoneAudioDevices;
 
     // New: Eyedropper mode
     bool m_eyedropperActive;
@@ -440,7 +450,7 @@ private:
 private slots:
     void onToolSelected(int toolId);
     void onCopyToClipboard();
-    void onSave();
+    void onSave(bool saveAs = false);
     void onClose();
     void onPinToDesktop();
     void onEyedropperRequested();

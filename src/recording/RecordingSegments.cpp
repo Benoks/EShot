@@ -1,9 +1,10 @@
 #include "RecordingSegments.h"
 
-#include <QDateTime>
+#include <QTemporaryDir>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QSaveFile>
 
 QString recordingSegmentPath(const QString &directory, const QString &stamp, int index)
 {
@@ -37,6 +38,15 @@ QByteArray ffmpegConcatList(const QStringList &segmentPaths)
         list += "file '" + quoted.toUtf8() + "'\n";
     }
     return list;
+}
+
+bool writeFfmpegConcatList(const QString &listPath, const QStringList &segmentPaths)
+{
+    QSaveFile file(listPath);
+    if (segmentPaths.isEmpty() || !file.open(QIODevice::WriteOnly))
+        return false;
+    const QByteArray list = ffmpegConcatList(segmentPaths);
+    return file.write(list) == list.size() && file.flush() && file.commit();
 }
 
 QStringList ffmpegConcatArguments(const QString &listPath, const QString &outputPath)
@@ -109,25 +119,24 @@ QString uniqueRecordingOutputPath(const QString &path,
     return path;
 }
 
-bool isStaleRecordingIntermediate(const QString &fileName, const QDateTime &lastModified,
-                                  const QDateTime &now)
+bool RecordingWorkspace::create(const QString &outputPath)
 {
-    if (!fileName.startsWith(QStringLiteral(".eshot_")) || !lastModified.isValid())
+    close();
+    const QDir parent = QFileInfo(outputPath).absoluteDir();
+    QTemporaryDir dir(parent.filePath(QStringLiteral(".eshot_recording_XXXXXX")));
+    if (!dir.isValid())
         return false;
-    return lastModified.secsTo(now) > 24 * 60 * 60;
+    dir.setAutoRemove(false);
+    m_path = dir.path();
+    return true;
 }
 
-int sweepStaleRecordingIntermediates(const QString &directory, const QDateTime &now)
+void RecordingWorkspace::close()
 {
-    int removed = 0;
-    const QFileInfoList entries = QDir(directory).entryInfoList(
-        {QStringLiteral(".eshot_*")}, QDir::Files | QDir::Hidden | QDir::System);
-    for (const QFileInfo &entry : entries) {
-        if (isStaleRecordingIntermediate(entry.fileName(), entry.lastModified(), now)
-            && QFile::remove(entry.absoluteFilePath()))
-            ++removed;
-    }
-    return removed;
+    if (m_path.isEmpty())
+        return;
+    QDir().rmdir(m_path);
+    m_path.clear();
 }
 
 QString gifIntermediateVideoPath(const QString &directory, const QString &stamp)

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QString>
 #include <QByteArray>
 
 namespace ApplicationInstanceCommand {
@@ -17,7 +18,7 @@ Command fromInvocation(bool captureRequested,
                        bool saveRequested,
                        bool quitRequested,
                        bool defaultToControl);
-QByteArray toWire(Command command);
-Command fromWire(const QByteArray &wireCommand);
+QByteArray toWire(Command command, const QString &savePath = {});
+Command fromWire(const QByteArray &wireCommand, QString *savePath = nullptr);
 
 }

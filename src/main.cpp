@@ -40,6 +40,8 @@
 #include <QMimeData>
 #include <QSessionManager>
 
+#include <optional>
+#include <QMessageBox>
 #include <functional>
 
 #include "core/BugReport.h"
@@ -336,17 +338,19 @@ public slots:
         return true;
     }
 
-    void onCaptureRequested()
+    void onCaptureRequested() { requestCapture({}); }
+
+    void requestCapture(const QString &savePath)
     {
         if (captureBlockedByDialog())
             return;
         if (closeBlockingDialogs()) {
-            QTimer::singleShot(80, this, &EShotApp::onCaptureRequested);
+            QTimer::singleShot(80, this, [this, savePath]() { requestCapture(savePath); });
             return;
         }
         if (cancelOpenCapture()) return;
         ensureOverlay();
-        m_overlay->startCapture();
+        m_overlay->startCapture(savePath);
     }
 
     // "Capture screen now": no overlay, so a fullscreen game keeps running.
@@ -354,6 +358,8 @@ public slots:
     // the input), it closes the overlay and captures the screen instead.
     void onScreenCaptureRequested()
     {
+        if (captureBlockedByDialog())
+            return;
         if (closeBlockingDialogs()) {
             QTimer::singleShot(80, this, &EShotApp::onScreenCaptureRequested);
             return;
@@ -365,7 +371,7 @@ public slots:
             m_overlay->cancelActiveCapture();
             // Give the compositor a moment to unmap the overlay.
             QTimer::singleShot(150, this, [this]() {
-                if (m_overlay)
+                if (m_overlay && !captureBlockedByDialog())
                     m_overlay->captureScreenNow();
             });
             return;
@@ -971,6 +977,9 @@ public slots:
                 startVideo);
         } else {
             startVideo();
+            // An audio-device check can still be running before capture starts.
+            if (m_recordingStartPending && m_videoRecorder && m_videoRecorder->isRecording())
+                activateRecordingHotkeys();
         }
     }
 
@@ -1039,14 +1048,20 @@ public slots:
     {
         m_recordingStartPending = false;
         finishRecordingUi();
+        const QString warningText = m_screenRecorder
+            ? m_screenRecorder->warnings().join(QLatin1Char('\n')) : QString();
         const QFileInfo fi(outputPath);
         rememberLastRecording(fi);
         copyRecordingAfterSaveIfEnabled(fi);
         if (m_trayIcon && m_showNotifications && m_notifyGif) {
-            showRecordingSavedNotification(
-                recordingSavedNotificationText(RecordingSavedKind::Gif, fi.absoluteFilePath(),
-                                               fi.size(), notificationLocale()),
-                fi.absoluteFilePath(), 5000);
+            QString message = recordingSavedNotificationText(
+                RecordingSavedKind::Gif, fi.absoluteFilePath(), fi.size(), notificationLocale());
+            if (!warningText.isEmpty())
+                message += QStringLiteral("\n") + warningText;
+            showRecordingSavedNotification(message, fi.absoluteFilePath(),
+                                           warningText.isEmpty() ? 5000 : 10000);
+        } else if (!warningText.isEmpty()) {
+            showFailureNotification(TranslationManager::recordingSaved() + QStringLiteral("\n") + warningText, 10000);
         }
         rebuildTrayMenu();
     }
@@ -1527,7 +1542,9 @@ private:
     {
         m_updateManager = new UpdateManager(this);
         m_updateManager->setBusyCheck([this]() {
-            return recordingBusy() || (m_overlay && m_overlay->isVisible());
+            return recordingBusy() || captureSessionDialogVisible()
+                || (m_overlay && (m_overlay->isCaptureActive() || m_overlay->isVisualSearchActive()))
+                || (m_updateManager->isSilentUpdate() && m_settingsDialog);
         });
         // Quit through the stop-and-save path in case a recording started
         // between the busy check and the installer launch.
@@ -1607,14 +1624,7 @@ private:
     static QString screenshotsFolder()
     {
         QSettings s("EShot", "EShot");
-        QString path = s.contains("screenshotSavePath")
-            ? s.value("screenshotSavePath").toString().trimmed()
-            : QDir(ComponentPaths::defaultSaveDirectory()).filePath(QStringLiteral("Screenshots"));
-        if (path.isEmpty())
-            path = s.value("savePath", ComponentPaths::defaultSaveDirectory()).toString();
-        if (path.trimmed().isEmpty())
-            path = ComponentPaths::defaultSaveDirectory();
-        return path;
+        return ComponentPaths::outputDirectory(s, ComponentPaths::Output::Screenshot);
     }
 
     void openScreenshotsFolder()
@@ -2031,7 +2041,8 @@ private:
             return Kind::Wizard;
         if (dialog->objectName() == QLatin1String("linuxDependencyDialog"))
             return Kind::Installer;
-        if (dialog->inherits("OcrDialog") || dialog->inherits("UploadDialog"))
+        if (dialog->inherits("OcrDialog") || dialog->inherits("UploadDialog")
+            || dialog->property("eshotCaptureDialog").toBool())
             return Kind::CaptureSession;
         for (const QWidget *parent = dialog->parentWidget(); parent; parent = parent->parentWidget()) {
             if (m_settingsDialog && parent == m_settingsDialog.data())
@@ -2119,13 +2130,8 @@ private:
         bool finished = false;
         poll.setInterval(250);
         connect(&poll, &QTimer::timeout, &loop, [&]() {
-            bool overlayVisible = m_overlay && m_overlay->isVisible();
-            // Native KDE per-output mode shows the capture in separate views.
-            const auto windows = QApplication::topLevelWidgets();
-            for (QWidget *window : windows) {
-                if (window && window->isVisible() && window->property("captureScreenName").isValid())
-                    overlayVisible = true;
-            }
+            const bool overlayVisible = m_overlay && (m_overlay->isCaptureActive()
+                                                       || m_overlay->isVisualSearchActive());
             overlaySeen = overlaySeen || overlayVisible;
             // Instant captures and failed starts never show the overlay.
             const bool captureStartedOrGaveUp = overlaySeen || waited.elapsed() > 3000;
@@ -2594,29 +2600,49 @@ int main(int argc, char *argv[])
         ? QStringLiteral("EShot.SingleInstance.%1").arg(qEnvironmentVariable("USER"))
         : QDir(runtimeDir).filePath(QStringLiteral("EShot.SingleInstance"));
 #endif
-    // Returns true if the command was forwarded to an already-running instance.
-    auto forwardToRunningInstance = [&parser, &controlOption, &captureOption,
-                                     &settingsOption, &saveOption, &quitOption,
-                                     &silentOption, &instanceName]() {
+    // A one-shot target travels with its request, never through shared settings.
+    const QString saveArg = parser.value(saveOption);
+    if (parser.isSet(saveOption) && saveArg.isEmpty()) {
+        qWarning() << "[EShot] --save requires a path argument";
+        return 1;
+    }
+    const QString cliSavePath = saveArg.isEmpty() ? QString() : QFileInfo(saveArg).absoluteFilePath();
+    const auto command = parser.isSet(controlOption)
+        ? ApplicationInstanceCommand::Control
+        : ApplicationInstanceCommand::fromInvocation(
+            parser.isSet(captureOption), parser.isSet(settingsOption),
+            parser.isSet(saveOption), parser.isSet(quitOption), !parser.isSet(silentOption));
+    const QByteArray wireCommand = ApplicationInstanceCommand::toWire(command, cliSavePath);
+    // A connection with a failed write/ack is still a live instance. Never
+    // replace its socket or retry a command which may already be queued.
+    auto forwardToRunningInstance = [&instanceName, &wireCommand](bool waitForAck = false)
+            -> std::optional<int> {
         QLocalSocket socket;
         socket.connectToServer(instanceName);
         if (!socket.waitForConnected(150))
-            return false;
-        const auto command = parser.isSet(controlOption)
-            ? ApplicationInstanceCommand::Control
-            : ApplicationInstanceCommand::fromInvocation(
-                parser.isSet(captureOption), parser.isSet(settingsOption),
-                parser.isSet(saveOption), parser.isSet(quitOption),
-                !parser.isSet(silentOption));
-        const QByteArray wireCommand = ApplicationInstanceCommand::toWire(command);
-        if (!wireCommand.isEmpty()) {
-            socket.write(wireCommand);
-            socket.waitForBytesWritten(500);
+            return std::nullopt;
+        if (wireCommand.isEmpty())
+            return 0;
+        if (socket.write(wireCommand) != wireCommand.size()) {
+            qWarning() << "[EShot] Could not send the command:" << socket.errorString();
+            return 1;
+        }
+        while (socket.bytesToWrite() > 0) {
+            if (!socket.waitForBytesWritten(1000)) {
+                qWarning() << "[EShot] Command write failed:" << socket.errorString();
+                return 1;
+            }
+        }
+        if (waitForAck || wireCommand.startsWith("save ")) {
+            if (!socket.canReadLine())
+                socket.waitForReadyRead(5000);
+            if (socket.readLine() != "ok\n") {
+                qWarning() << "[EShot] No command acknowledgement";
+                return 1;
+            }
         }
         socket.disconnectFromServer();
-        qDebug() << "[EShot] Forwarded command to the running instance:"
-                 << wireCommand.trimmed();
-        return true;
+        return 0;
     };
     // Asks a running instance to quit and waits briefly until it is gone.
     auto quitRunningInstance = [&instanceName]() {
@@ -2666,28 +2692,8 @@ int main(int argc, char *argv[])
     }
 #endif
 
-    // --save PATH: persist the one-shot target before forwarding, so a
-    // running instance (the usual case) saves the capture to PATH too. The
-    // relative path is resolved against this process's working directory.
-    QString cliSavePath;
-    if (parser.isSet(saveOption)) {
-        cliSavePath = parser.value(saveOption);
-        if (cliSavePath.isEmpty()) {
-            qWarning() << "[EShot] --save requires a path argument";
-        } else {
-            QFileInfo fi(cliSavePath);
-            QDir().mkpath(fi.absolutePath());
-            // Do not persist savePath here: a one-shot --save invocation must
-            // not permanently change the configured save directory.
-            QSettings s("EShot", "EShot");
-            s.setValue("cliSaveFullPath", fi.absoluteFilePath());
-            s.setValue("cliSaveRequestedAt", QDateTime::currentSecsSinceEpoch());
-            s.sync();
-        }
-    }
-
-    if (forwardToRunningInstance())
-        return 0;
+    if (const auto result = forwardToRunningInstance())
+        return *result;
     // Nothing to quit. Return before the elevated hand-over below, which would
     // otherwise start EShot (Setup runs "EShot.exe --quit" before updating).
     if (parser.isSet(quitOption))
@@ -2707,7 +2713,23 @@ int main(int argc, char *argv[])
     // run level is not elevated) cannot loop here.
     if (settings.value("runElevated", false).toBool() && !parser.isSet(fromElevatedTaskOption)
         && !WindowsElevatedStartup::isProcessElevated() && WindowsElevatedStartup::launchElevated()) {
-        return 0;
+        // The scheduled task has fixed --silent arguments. Deliver the request
+        // after its per-user local server is listening.
+        if (wireCommand.isEmpty())
+            return 0;
+        QElapsedTimer waiting;
+        waiting.start();
+        while (waiting.elapsed() < 10000) {
+            if (const auto result = forwardToRunningInstance(true)) {
+                if (*result == 0)
+                    return 0;
+                break;
+            }
+            QThread::msleep(75);
+        }
+        qWarning() << "[EShot] Elevated instance did not accept the command";
+        QMessageBox::warning(nullptr, QStringLiteral("EShot"), TranslationManager::tr("instanceCommandFailed"));
+        return 1;
     }
 #endif
 
@@ -2717,8 +2739,8 @@ int main(int argc, char *argv[])
         // Another instance may have grabbed the lock between the probe above
         // and this listen() call. Retry the connection before removing the
         // socket file so a live server is never clobbered.
-        if (forwardToRunningInstance())
-            return 0;
+        if (const auto result = forwardToRunningInstance())
+            return *result;
         // Stale socket file left behind by a crashed instance.
         QLocalServer::removeServer(instanceName);
         if (!instanceServer.listen(instanceName)) {
@@ -2737,11 +2759,22 @@ int main(int argc, char *argv[])
     QObject::connect(&instanceServer, &QLocalServer::newConnection,
                      [&instanceServer, &eshotApp]() {
         while (QLocalSocket *socket = instanceServer.nextPendingConnection()) {
+            socket->setReadBufferSize(256 * 1024);
             const auto dispatch = [socket, &eshotApp]() {
-                const auto command = ApplicationInstanceCommand::fromWire(socket->readAll());
+                if (!socket->canReadLine()) {
+                    if (socket->bytesAvailable() >= socket->readBufferSize())
+                        socket->abort();
+                    return;
+                }
+                QString savePath;
+                const auto command = ApplicationInstanceCommand::fromWire(socket->readLine(), &savePath);
+                if (command != ApplicationInstanceCommand::None)
+                    socket->write("ok\n");
+                socket->disconnectFromServer();
                 if (command == ApplicationInstanceCommand::Capture) {
-                    QMetaObject::invokeMethod(&eshotApp, "onCaptureRequested",
-                                              Qt::QueuedConnection);
+                    QTimer::singleShot(0, &eshotApp, [&eshotApp, savePath]() {
+                        eshotApp.requestCapture(savePath);
+                    });
                 } else if (command == ApplicationInstanceCommand::Settings) {
                     QMetaObject::invokeMethod(&eshotApp, "onSettingsRequested",
                                               Qt::QueuedConnection);
@@ -2800,7 +2833,9 @@ int main(int argc, char *argv[])
     }
 
     if (parser.isSet(captureOption) || !cliSavePath.isEmpty()) {
-        QMetaObject::invokeMethod(&eshotApp, "onCaptureRequested", Qt::QueuedConnection);
+        QTimer::singleShot(0, &eshotApp, [&eshotApp, cliSavePath]() {
+            eshotApp.requestCapture(cliSavePath);
+        });
     } else if (controlRequested && !firstRunRequired) {
         QMetaObject::invokeMethod(&eshotApp, "onControlRequested", Qt::QueuedConnection);
     } else if (parser.isSet(settingsOption)) {

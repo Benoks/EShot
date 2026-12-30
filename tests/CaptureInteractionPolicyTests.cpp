@@ -6,6 +6,76 @@
 class CaptureInteractionPolicyTests : public QObject {
     Q_OBJECT
 private slots:
+    void movingDuringDragPreservesSizeAndCornerOrder()
+    {
+        const QRect canvas(0, 0, 800, 600);
+        for (const int dx : {-100, 100}) {
+            for (const int dy : {-75, 75}) {
+                SelectionDrag drag;
+                QPoint start(250, 220);
+                QPoint end = start;
+                drag.update(start, end, start + QPoint(dx, dy), canvas);
+                const QRect original = rectFromCorners(start, end);
+
+                drag.moving = true;
+                const QPoint shift(21, -12);
+                drag.update(start, end, end + shift, canvas);
+                QCOMPARE(rectFromCorners(start, end), original.translated(shift));
+                QCOMPARE(start, QPoint(271, 208));
+                QCOMPARE(end - start, QPoint(dx, dy));
+
+                drag.moving = false;
+                drag.update(start, end, end + QPoint(15, 5), canvas);
+                QCOMPARE(start, QPoint(271, 208));
+                QCOMPARE(end - start, QPoint(dx + 15, dy + 5));
+            }
+        }
+    }
+
+    void movementStopsAtEdgesWithoutAResizeOnRelease()
+    {
+        const QRect canvas(-250, -100, 700, 500);
+        QPoint start(70, 80);
+        QPoint end(10, 40);
+        SelectionDrag drag;
+        drag.moving = true;
+        const QPoint pointer(440, 390);
+        drag.update(start, end, pointer, canvas);
+        QCOMPARE(start, canvas.bottomRight());
+        QCOMPARE(end, QPoint(389, 359));
+
+        drag.moving = false;
+        drag.update(start, end, pointer, canvas);
+        QCOMPARE(end, QPoint(389, 359));
+        drag.update(start, end, pointer - QPoint(10, 10), canvas);
+        QCOMPARE(end, QPoint(379, 349));
+
+        drag.moving = true;
+        drag.update(start, end, QPoint(-600, -600), canvas);
+        QCOMPARE(end, canvas.topLeft());
+        QCOMPARE(start - end, QPoint(70, 50));
+    }
+
+    void spaceRespectsCustomShortcuts()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QSettings settings(dir.filePath("shortcuts.ini"), QSettings::IniFormat);
+        QVERIFY(spaceMovesSelection(settings, Qt::NoModifier));
+        QVERIFY(spaceMovesSelection(settings, Qt::ControlModifier));
+        QVERIFY(!spaceMovesSelection(settings, Qt::AltModifier));
+        QVERIFY(!spaceMovesSelection(settings, Qt::ShiftModifier));
+
+        settings.setValue("overlayShortcut/actionCopy", "Ctrl+Space");
+        QVERIFY(spaceMovesSelection(settings, Qt::NoModifier));
+        QVERIFY(!spaceMovesSelection(settings, Qt::ControlModifier));
+        settings.setValue("overlayShortcut/toolText", "Space");
+        QVERIFY(!spaceMovesSelection(settings, Qt::NoModifier));
+        settings.setValue("overlayShortcut/toolText", "");
+        QVERIFY(spaceMovesSelection(settings, Qt::NoModifier));
+        QCOMPARE(settings.group(), QString());
+    }
+
     void resizeHandleReleasesActiveTool()
     {
         QVERIFY(shouldReleaseToolForResize(true, 3, 0));

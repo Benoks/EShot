@@ -17,6 +17,7 @@
 #include <QMap>
 #include <QPointer>
 #include <QVector>
+#include "../recording/RecordingSettingsPolicy.h"
 #include "../core/PlatformHotkey.h"
 
 class QNetworkAccessManager;
@@ -89,6 +90,9 @@ private:
     void syncRecordingQualityPresets();
     void updatePrintScreenConflictUi();
     bool updateHotkeyConflictUi();
+    bool packageOperationActive() const;
+    void finishPackageOperation();
+    void processOcrQueue();
     void refreshPackageStatus();
     void downloadOcrLanguage(const QString &code);
     void deleteOcrLanguage(const QString &code);
@@ -224,6 +228,8 @@ private:
     QKeySequenceEdit *m_windowCaptureHotkeyEdit = nullptr;
     QKeySequenceEdit *m_screenCaptureHotkeyEdit = nullptr;
     QKeySequenceEdit *m_lastRegionHotkeyEdit = nullptr;
+    QMap<QString, QLabel*> m_overlayConflictLabels;
+    QVariantMap m_importedAnnotationStyle;
     QMap<QString, QKeySequenceEdit*> m_overlayHotkeyEdits;
     // Global hotkeys cross-checked for duplicates (HotkeyManager ids).
     struct GlobalHotkeyField {
@@ -245,6 +251,9 @@ private:
     QComboBox *m_videoQualityPresetCombo = nullptr;
     // "Custom" was picked (or stored): edits keep it instead of snapping
     // back to a preset whose values they happen to match.
+    // Keep drafts local until Save, including a switch away from Custom.
+    std::optional<GifQualityValues> m_customGif;
+    std::optional<VideoQualityValues> m_customVideo;
     bool m_gifQualityCustomChosen = false;
     bool m_videoQualityCustomChosen = false;
     QToolButton *m_videoAdvancedToggle = nullptr;

@@ -76,7 +76,7 @@ void UguuUploader::upload()
     m_multipart = new QHttpMultiPart(QHttpMultiPart::FormDataType);
 
     QHttpPart filePart;
-    filePart.setHeader(QNetworkRequest::ContentTypeHeader, QVariant(QStringLiteral("image/png")));
+    filePart.setHeader(QNetworkRequest::ContentTypeHeader, QVariant(imageMimeType()));
     filePart.setHeader(QNetworkRequest::ContentDispositionHeader,
                        QVariant(QStringLiteral("form-data; name=\"files[]\"; filename=\"%1\"")
                                     .arg(sanitizedFileName(imagePath()))));

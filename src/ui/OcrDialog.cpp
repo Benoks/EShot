@@ -12,8 +12,6 @@
 #include <QMessageBox>
 #include <QDebug>
 #include <QSettings>
-#include <QDir>
-#include <QFileInfo>
 #include <QStandardItemModel>
 #include <QStandardItem>
 #include <QColor>
@@ -161,7 +159,8 @@ void OcrDialog::populateLanguages()
 
     const QString missingTip = TranslationManager::ocrLanguagePackMissing();
 
-    const bool automaticAvailable = !installedOcrLanguageCodes(OcrEngine::tessdataDir()).isEmpty();
+    const auto installedCodes = installedOcrLanguageCodes(OcrEngine::tessdataDir());
+    const bool automaticAvailable = !installedCodes.isEmpty();
     m_langCombo->addItem(TranslationManager::ocrAutomatic(), QStringLiteral("auto"));
     m_langCombo->setItemData(0, automaticAvailable, LanguageInstalledRole);
     if (!automaticAvailable) {
@@ -175,7 +174,7 @@ void OcrDialog::populateLanguages()
 
     for (const auto &language : languages) {
         const QString tag = QString::fromLatin1(language.tag);
-        const bool installed = isLanguageInstalled(tag);
+        const bool installed = installedCodes.contains(OcrEngine::mapLanguageTag(tag));
         m_langCombo->addItem(QString::fromUtf8(language.label), tag);
         const int row = m_langCombo->count() - 1;
         m_langCombo->setItemData(row, installed, LanguageInstalledRole);
@@ -188,15 +187,6 @@ void OcrDialog::populateLanguages()
             item->setToolTip(missingTip);
         }
     }
-}
-
-bool OcrDialog::isLanguageInstalled(const QString &tag) const
-{
-    const QString mapped = OcrEngine::mapLanguageTag(tag);
-    if (mapped.isEmpty()) {
-        return false;
-    }
-    return QFileInfo::exists(QDir(OcrEngine::tessdataDir()).filePath(mapped + QStringLiteral(".traineddata")));
 }
 
 int OcrDialog::firstInstalledLanguageIndex() const

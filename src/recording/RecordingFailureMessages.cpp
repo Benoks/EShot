@@ -54,6 +54,7 @@ QString knownReason(const QString &line)
         {"no frames captured", "recFailNoFrames"},
         {"no video was recorded", "recFailNoVideo"},
         {"cannot create output directory", "recFailOutputDir"},
+        {"cannot create temporary recording directory", "recFailOutputDir"},
         {"cannot start ffmpeg", "recFailFfmpegStart"},
         {"failed to mux system audio", "recFailAudioMux"},
         {"No GStreamer AAC encoder is installed", "recFailAacEncoder"},
@@ -151,7 +152,8 @@ RecordingFailureMessage recordingFailureMessage(const QString &reason)
         text = TranslationManager::tr("recFailUnexpected")
                    .arg(recordingFailureSummaryLine(first));
         for (const QString &line : std::as_const(lines)) {
-            if (startsWithTranslatedPrefix(line, "recVideoKeptAt"))
+            if (startsWithTranslatedPrefix(line, "recVideoKeptAt")
+                || startsWithTranslatedPrefix(line, "recAudioKeptAt"))
                 details.append(line);
         }
     }

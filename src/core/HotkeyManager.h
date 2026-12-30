@@ -6,17 +6,11 @@
 #include <QHash>
 #include <QList>
 #include <QPair>
-#include "PlatformHotkey.h"
+#include "HotkeyTransaction.h"
 
 class LinuxPortalGlobalShortcuts;
 class LinuxKGlobalAccelShortcuts;
 class QSocketNotifier;
-
-struct HotkeyBinding {
-    int id = 0;
-    UINT modifiers = 0;
-    UINT virtualKey = 0;
-};
 
 class HotkeyManager : public QObject, public QAbstractNativeEventFilter {
     Q_OBJECT
@@ -27,16 +21,9 @@ public:
     void unregisterHotkey(int id);
     void unregisterAllHotkeys();
     bool reRegisterCaptureHotkey(UINT modifiers, UINT virtualKey);
-    bool reRegisterRecordingHotkeys(UINT pauseModifiers, UINT pauseVirtualKey,
-                                    UINT stopModifiers, UINT stopVirtualKey,
-                                    UINT cancelModifiers, UINT cancelVirtualKey);
-    bool reRegisterActionHotkeys(UINT instantModifiers, UINT instantVirtualKey,
-                                 UINT gifModifiers, UINT gifVirtualKey,
-                                 UINT videoModifiers, UINT videoVirtualKey,
-                                 UINT windowModifiers, UINT windowVirtualKey);
-    // Optional keys without a default: "Capture screen now" (HOTKEY_SCREEN_CAPTURE)
-    // and "Capture last region" (HOTKEY_LAST_REGION_CAPTURE); virtualKey 0 disables it.
-    bool reRegisterOptionalHotkey(int id, UINT modifiers, UINT virtualKey);
+    // Applies every changed group in one transaction. Returns the rejected
+    // shortcut for display on failure, or an empty string on success.
+    QString applyHotkeyChanges(const QList<HotkeyBinding> &changes);
     bool requestLinuxPortalShortcutRebind();
     bool linuxPortalShortcutsAvailable() const;
     UINT captureModifiers() const { return m_captureModifiers; }
@@ -96,18 +83,6 @@ private:
     UINT m_recordingCancelModifiers = 0;
     UINT m_recordingCancelVirtualKey = 0;
     bool m_recordingHotkeysActive = false;
-    UINT m_instantCaptureModifiers = 0;
-    UINT m_instantCaptureVirtualKey = 0;
-    UINT m_gifCaptureModifiers = 0;
-    UINT m_gifCaptureVirtualKey = 0;
-    UINT m_videoCaptureModifiers = 0;
-    UINT m_videoCaptureVirtualKey = 0;
-    UINT m_windowCaptureModifiers = 0;
-    UINT m_windowCaptureVirtualKey = 0;
-    UINT m_screenCaptureModifiers = 0;
-    UINT m_screenCaptureVirtualKey = 0;
-    UINT m_lastRegionModifiers = 0;
-    UINT m_lastRegionVirtualKey = 0;
     void *m_x11Display = nullptr;
     unsigned long m_x11RootWindow = 0;
     QSocketNotifier *m_x11Notifier = nullptr;

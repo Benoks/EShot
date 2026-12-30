@@ -1,6 +1,8 @@
 #include <QtTest>
 #include <QProcess>
+#include <QScopeGuard>
 #include <QTemporaryDir>
+#include <QThreadPool>
 #include <atomic>
 #include <thread>
 
@@ -8,6 +10,7 @@
 // cancellation implementation and process-finished handlers remain real.
 #include "recording/ScreenRecorder.h"
 #include "recording/VideoRecorder.h"
+#include "recording/AudioDevices.h"
 
 class RecordingCancellationTests : public QObject
 {
@@ -29,8 +32,10 @@ private slots:
         QTest::addColumn<bool>("starting");
         QTest::newRow("ffmpeg-running") << false << false;
         QTest::newRow("ffmpeg-starting") << false << true;
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS)
         QTest::newRow("portal-running") << true << false;
         QTest::newRow("portal-starting") << true << true;
+#endif
     }
 
     void videoCancelCompletesAfterEncoderCleanup()
@@ -48,7 +53,11 @@ private slots:
         QSignalSpy saved(&recorder, &VideoRecorder::recordingStopped);
         QSignalSpy failed(&recorder, &VideoRecorder::recordingFailed);
         QTemporaryDir dir;
-        recorder.m_segmentPath = dir.filePath(QStringLiteral("segment.mp4"));
+        QVERIFY(dir.isValid());
+        QFile segment(dir.filePath(QStringLiteral(".eshot_segment_s_001.mp4")));
+        QVERIFY(segment.open(QIODevice::WriteOnly));
+        segment.close();
+        recorder.m_segmentPath = segment.fileName();
         recorder.m_recording = !starting;
         recorder.m_starting = starting && !portal;
         recorder.m_gstStarting = starting && portal;
@@ -66,6 +75,7 @@ private slots:
         QTRY_COMPARE(canceled.count(), 1);
         QCOMPARE(started.count(), 0);
         QVERIFY(inactiveAtCompletion);
+        QVERIFY(!segment.exists());
         QVERIFY(!recorder.isRecording());
         QVERIFY(!recorder.isPaused());
         QVERIFY(!recorder.isFinalizing());
@@ -153,6 +163,207 @@ private slots:
         return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
     }
 
+    static QByteArray loopbackWave(int bytes = 256)
+    {
+        const QByteArray pcm = QByteArray::fromHex("0100020080bb000000ee020004001000");
+        return wavFileHeader(pcm, bytes) + QByteArray(bytes, 'a');
+    }
+
+    void failedStartReleasesPreparedSource()
+    {
+        VideoRecorder video;
+        ScreenRecorder gif;
+        video.m_preparedStream.pipewireFd = QSharedPointer<int>::create(-1);
+        gif.m_preparedStream.pipewireFd = QSharedPointer<int>::create(-1);
+        const QRect invalidRegion(0, 0, 2, 2);
+        video.start(invalidRegion, 30, 0, 24, false, 0, {}, false, 0, {});
+        gif.start(invalidRegion, 12, 0, 0, {});
+        QVERIFY(!video.m_preparedStream.pipewireFd);
+        QVERIFY(!gif.m_preparedStream.pipewireFd);
+    }
+
+#ifdef Q_OS_WIN
+    void directShowScanIgnoresRetiredContextsAndReturnsOnce()
+    {
+        // The test executable supplies a synthetic FFmpeg device listing.
+        const QString ffmpeg = QCoreApplication::applicationFilePath();
+        int responses = 0;
+        const auto receive = [&](const RecordingAudioDevices &result) {
+            ++responses;
+            QCOMPARE(result.dshow.size(), 1);
+            QCOMPARE(result.dshow.first().name, QStringLiteral("Test microphone"));
+        };
+        QObject active;
+        {
+            QObject retired;
+            requestRecordingAudioDevices(ffmpeg, false, &retired, receive);
+            requestRecordingAudioDevices(ffmpeg, false, &active, receive);
+            QCOMPARE(responses, 0);
+        }
+        QTRY_COMPARE(responses, 1);
+        requestRecordingAudioDevices(ffmpeg, false, &active, receive);
+        QCOMPARE(responses, 2); // Cache hit, with no background refresh.
+    }
+#elif defined(Q_OS_LINUX)
+    void audioCheckCanBeCanceledAndRestarted()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        // No pactl in this PATH. The continuation cannot start a real
+        // capture either, because the output parent is a regular file.
+        const QByteArray path = qgetenv("PATH");
+        const auto restore = qScopeGuard([path]() {
+            QThreadPool::globalInstance()->waitForDone();
+            qputenv("PATH", path);
+        });
+        QVERIFY(qputenv("PATH", dir.path().toUtf8()));
+        const QString parent = dir.filePath(QStringLiteral("file"));
+        writeFile(parent, "existing");
+        VideoRecorder recorder;
+        recorder.m_outputPath = parent;
+        QSignalSpy canceled(&recorder, &VideoRecorder::recordingCanceled);
+        QSignalSpy failed(&recorder, &VideoRecorder::recordingFailed);
+        auto start = [&](const QString &leaf, int volume) {
+            recorder.start(QRect(0, 0, 64, 64), 30, 0, 24, true, 0, {}, true, volume,
+                           QStringLiteral("default"), parent + QLatin1Char('/') + leaf);
+        };
+        for (bool stop : {true, false}) {
+            recorder.m_preparedStream.pipewireFd = QSharedPointer<int>::create(-1);
+            start(QStringLiteral("aborted.mp4"), 80);
+            QVERIFY(recorder.isRecording());
+            QVERIFY(recorder.m_checkingAudio);
+            if (stop)
+                recorder.stop();
+            else
+                recorder.cancel();
+            QVERIFY(!recorder.isRecording());
+            QVERIFY(!recorder.m_preparedStream.pipewireFd);
+            QCOMPARE(readFile(parent), QByteArray("existing"));
+            QVERIFY(QThreadPool::globalInstance()->waitForDone(5000));
+        }
+        QCOMPARE(canceled.count(), 2);
+        QCOMPARE(failed.count(), 0);
+        // Earlier results are still queued when a third request starts.
+        recorder.m_preparedStream.pipewireFd = QSharedPointer<int>::create(-1);
+        start(QStringLiteral("restart.mp4"), 80);
+        QVERIFY(recorder.m_checkingAudio);
+        QTRY_COMPARE(failed.count(), 1);
+        QCOMPARE(recorder.m_outputPath, parent + QStringLiteral("/restart.mp4"));
+        QVERIFY(!recorder.m_preparedStream.pipewireFd);
+        QVERIFY(!recorder.isRecording());
+        QVERIFY(recorder.m_microphoneEnabled); // Failed discovery is not a missing device.
+        start(QStringLiteral("silent.mp4"), 0);
+        QCOMPARE(failed.count(), 2); // No asynchronous probe for muted inputs.
+        QVERIFY(!recorder.m_checkingAudio);
+    }
+#endif
+
+    void failedVideoConcatListKeepsAllPartsAndSystemAudio()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        VideoRecorder recorder;
+        QSignalSpy failed(&recorder, &VideoRecorder::recordingFailed);
+        recorder.m_outputPath = dir.filePath(QStringLiteral("out.mp4"));
+        QVERIFY(recorder.m_workspace.create(recorder.m_outputPath));
+        const QDir work(recorder.m_workspace.path());
+        recorder.m_systemAudioLoopback = true;
+        recorder.m_audioPath = work.filePath(QStringLiteral("capture.wav"));
+        recorder.m_videoOnlyPath = work.filePath(QStringLiteral("video.mp4"));
+        recorder.m_segmentStamp = QStringLiteral("s");
+        recorder.m_segmentPaths = {recorder.m_videoOnlyPath, work.filePath(QStringLiteral("second.mp4"))};
+        writeFile(recorder.m_segmentPaths.first(), "first");
+        writeFile(recorder.m_segmentPaths.last(), "second");
+        writeFile(recorder.m_audioPath, loopbackWave());
+        QVERIFY(work.mkdir(QStringLiteral(".eshot_segments_s.txt")));
+        recorder.finishRecording();
+        QCOMPARE(failed.count(), 1);
+        QVERIFY(!recorder.isRecording());
+        QCOMPARE(readFile(dir.filePath(QStringLiteral("out_part1.mp4"))), QByteArray("first"));
+        QCOMPARE(readFile(dir.filePath(QStringLiteral("out_part2.mp4"))), QByteArray("second"));
+        QCOMPARE(readFile(dir.filePath(QStringLiteral("out.wav"))), loopbackWave());
+        QVERIFY(failed.first().first().toString().contains(QStringLiteral("out.wav")));
+    }
+
+    void failedGifConcatListKeepsAllParts()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        ScreenRecorder recorder;
+        QSignalSpy failed(&recorder, &ScreenRecorder::recordingFailed);
+        recorder.m_outputPath = dir.filePath(QStringLiteral("out.gif"));
+        QVERIFY(recorder.m_workspace.create(recorder.m_outputPath));
+        const QDir work(recorder.m_workspace.path());
+        recorder.m_portalVideoPath = work.filePath(QStringLiteral("video.mp4"));
+        recorder.m_portalSegmentStamp = QStringLiteral("s");
+        recorder.m_portalSegments = {recorder.m_portalVideoPath, work.filePath(QStringLiteral("second.mp4"))};
+        writeFile(recorder.m_portalSegments.first(), "first");
+        writeFile(recorder.m_portalSegments.last(), "second");
+        QVERIFY(work.mkdir(QStringLiteral(".eshot_segments_s.txt")));
+        recorder.finishPortalRecording();
+        QCOMPARE(failed.count(), 1);
+        if (!recorder.ffmpegPath().isEmpty())
+            QVERIFY(failed.first().first().toString().startsWith(QStringLiteral("cannot open output:")));
+        QVERIFY(!recorder.isRecording());
+        QCOMPARE(readFile(dir.filePath(QStringLiteral("out_part1.mp4"))), QByteArray("first"));
+        QCOMPARE(readFile(dir.filePath(QStringLiteral("out_part2.mp4"))), QByteArray("second"));
+    }
+
+    void failedMuxPreservesAudioWithoutOverwritingFiles()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        VideoRecorder recorder;
+        QSignalSpy saved(&recorder, &VideoRecorder::recordingStopped);
+        recorder.m_outputPath = dir.filePath(QStringLiteral("out.mp4"));
+        recorder.m_videoOnlyPath = dir.filePath(QStringLiteral(".video.mp4"));
+        recorder.m_audioPath = dir.filePath(QStringLiteral(".audio.wav"));
+        writeFile(recorder.m_videoOnlyPath, "video");
+        writeFile(recorder.m_audioPath, loopbackWave());
+        writeFile(dir.filePath(QStringLiteral("out.wav")), "existing");
+        recorder.useVideoWithoutSystemAudio(QStringLiteral("mux failed"));
+        QCOMPARE(saved.count(), 1);
+        QCOMPARE(readFile(recorder.m_outputPath), QByteArray("video"));
+        QCOMPARE(readFile(dir.filePath(QStringLiteral("out.wav"))), QByteArray("existing"));
+        QCOMPARE(readFile(dir.filePath(QStringLiteral("out_2.wav"))), loopbackWave());
+        QVERIFY(recorder.warnings().last().contains(QStringLiteral("out_2.wav")));
+        recorder.m_audioPath = dir.filePath(QStringLiteral(".empty.wav"));
+        writeFile(recorder.m_audioPath, loopbackWave(0));
+        QVERIFY(recorder.keepSystemAudio().isEmpty());
+        QVERIFY(!QFile::exists(dir.filePath(QStringLiteral(".empty.wav"))));
+    }
+
+    void gifWarnsOnlyWhenAPausedSegmentWasLostOrSalvaged_data()
+    {
+        QTest::addColumn<bool>("playable");
+        QTest::addColumn<bool>("crashed");
+        QTest::newRow("kept") << true << false;
+        QTest::newRow("salvaged") << true << true;
+        QTest::newRow("dropped") << false << true;
+    }
+
+    void gifWarnsOnlyWhenAPausedSegmentWasLostOrSalvaged()
+    {
+        QFETCH(bool, playable);
+        QFETCH(bool, crashed);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        ScreenRecorder recorder;
+        recorder.m_process = encoder(&recorder);
+        recorder.m_process->kill();
+        QVERIFY(recorder.m_process->waitForFinished());
+        recorder.m_recording = true;
+        recorder.m_portalRecording = true;
+        recorder.m_paused = true;
+        recorder.m_portalSegmentPath = dir.filePath(QStringLiteral("segment.mp4"));
+        writeFile(recorder.m_portalSegmentPath, playable
+            ? QByteArray::fromHex("000000086d6f6f76000000096d646174ff") : QByteArray("broken"));
+        recorder.handlePortalSegmentEnded(crashed ? 9 : 0,
+            crashed ? QProcess::CrashExit : QProcess::NormalExit, {});
+        QCOMPARE(recorder.warnings().size(), crashed ? 1 : 0);
+        QCOMPARE(recorder.m_portalSegments.size(), playable ? 1 : 0);
+    }
+
     // The quit watchdog destroys a recorder that is still finalizing; that
     // must keep the footage, not delete it like a cancel.
     void videoQuitDuringJoinKeepsTheParts()
@@ -188,10 +399,11 @@ private slots:
         recorder->m_audioPath = dir.filePath(QStringLiteral(".eshot_audio_s.wav"));
         writeFile(recorder->m_outputPath, "partial mux");
         writeFile(recorder->m_videoOnlyPath, "video");
-        writeFile(recorder->m_audioPath, "audio");
+        writeFile(recorder->m_audioPath, loopbackWave());
         recorder->m_muxProcess = encoder(recorder);
         delete recorder;
         QCOMPARE(readFile(dir.filePath(QStringLiteral("out.mp4"))), QByteArray("video"));
+        QCOMPARE(readFile(dir.filePath(QStringLiteral("out.wav"))), loopbackWave());
         QVERIFY(!QFile::exists(dir.filePath(QStringLiteral(".eshot_video_s.mp4"))));
     }
 
@@ -246,8 +458,10 @@ private slots:
     {
         QTest::addColumn<bool>("portal");
         QTest::addColumn<bool>("withProcess");
+#if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS)
         QTest::newRow("portal-before-launch") << true << false;
         QTest::newRow("portal-before-playing") << true << true;
+#endif
         QTest::newRow("ffmpeg-before-progress") << false << true;
     }
 
@@ -304,6 +518,12 @@ int main(int argc, char **argv)
     QCoreApplication app(argc, argv);
     if (app.arguments().contains(QStringLiteral("--encoder-child")))
         return app.exec();
+#ifdef Q_OS_WIN
+    if (app.arguments().contains(QStringLiteral("-list_devices"))) {
+        QTextStream(stderr) << "[dshow @ 000001] \"Test microphone\" (audio)\n";
+        return 0;
+    }
+#endif
     RecordingCancellationTests tests;
     return QTest::qExec(&tests, argc, argv);
 }

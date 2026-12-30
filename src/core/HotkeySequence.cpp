@@ -2,7 +2,7 @@
 
 bool keySequenceToWin32(const QKeySequence &seq, UINT &modifiers, UINT &vkey)
 {
-    if (seq.isEmpty()) return false;
+    if (seq.count() != 1) return false;
 
     QKeyCombination combo = seq[0];
     Qt::KeyboardModifiers qtMod = combo.keyboardModifiers();

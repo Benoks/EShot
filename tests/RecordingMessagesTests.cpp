@@ -36,6 +36,7 @@ private slots:
             {"no frames captured", "recFailNoFrames"},
             {"no video was recorded", "recFailNoVideo"},
             {"cannot create output directory", "recFailOutputDir"},
+            {"cannot create temporary recording directory", "recFailOutputDir"},
             {"cannot start ffmpeg", "recFailFfmpegStart"},
             {"failed to mux system audio", "recFailAudioMux"},
             {"No GStreamer AAC encoder is installed", "recFailAacEncoder"},
@@ -67,6 +68,16 @@ private slots:
         TranslationManager::setLanguage(TranslationManager::Turkish, false);
         QCOMPARE(recordingFailureMessage(QStringLiteral("region too small")).text,
                  QString::fromUtf8("Seçilen alan kaydetmek için çok küçük."));
+    }
+
+    void preservesRecoveredAudioLocation()
+    {
+        const QString audio = TranslationManager::tr("recAudioKeptAt").arg(QStringLiteral("/tmp/sound.wav"));
+        QVERIFY(audio.contains(QStringLiteral("/tmp/sound.wav")));
+        for (const auto &reason : {QStringLiteral("failed to mux system audio"), QStringLiteral("ffmpeg error")}) {
+            const auto message = recordingFailureMessage(reason + QLatin1Char('\n') + audio);
+            QVERIFY(message.text.endsWith(audio));
+        }
     }
 
     void mapsProcessExitCodes()
@@ -199,13 +210,14 @@ private slots:
 
     void copiedFileMimeDataCarriesTheFileUrl()
     {
-        const std::unique_ptr<QMimeData> data(
-            recordingFileMimeData(QStringLiteral("/tmp/EShot/video one.mp4")));
+        const QString path = QDir::temp().absoluteFilePath(QStringLiteral("EShot/video one.mp4"));
+        const auto expected = QUrl::fromLocalFile(path);
+        const std::unique_ptr<QMimeData> data(recordingFileMimeData(path));
         QVERIFY(data->hasUrls());
-        QCOMPARE(data->urls(), QList<QUrl>({QUrl::fromLocalFile(QStringLiteral("/tmp/EShot/video one.mp4"))}));
+        QCOMPARE(data->urls(), QList<QUrl>({expected}));
         QVERIFY(data->formats().contains(QStringLiteral("text/uri-list")));
         QCOMPARE(data->data(QStringLiteral("x-special/gnome-copied-files")),
-                 QByteArray("copy\nfile:///tmp/EShot/video%20one.mp4"));
+                 QByteArray("copy\n") + expected.toEncoded());
     }
 };
 

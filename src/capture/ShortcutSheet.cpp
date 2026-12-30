@@ -114,7 +114,7 @@ bool isGesture(const QString &key)
 {
     using TM = TranslationManager;
     static const char *const gestures[] = {"keyDrag", "keyDoubleClick", "keyClick", "keyCtrlClick",
-                                           "keyShiftDrag", "keyAltDrag", "keyDragHandle", "keyRightClick"};
+                                           "keyCtrlDrag", "keyShiftDrag", "keyAltDrag", "keyDragHandle", "keyRightClick"};
     for (const char *gesture : gestures) {
         if (key == TM::tr(gesture))
             return true;
@@ -202,10 +202,13 @@ ShortcutSheetLayer::ShortcutSheetLayer(QWidget *parent)
     hide();
 }
 
-void ShortcutSheetLayer::open(const QRect &monitorRect, bool windowSelection)
+void ShortcutSheetLayer::open(const QRect &monitorRect, bool windowSelection,
+                              bool quickCopy, bool moveDuringDrag)
 {
     m_monitorRect = monitorRect;
     m_windowSelection = windowSelection;
+    m_quickCopy = quickCopy;
+    m_moveDuringDrag = moveDuringDrag;
     if (parentWidget())
         setGeometry(parentWidget()->rect());
     show();
@@ -218,7 +221,7 @@ void ShortcutSheetLayer::paintEvent(QPaintEvent *)
     QPainter painter(this);
     painter.fillRect(rect(), QColor(0, 0, 0, 110));
     drawShortcutSheet(painter, m_monitorRect.isValid() ? m_monitorRect : rect(),
-                      m_windowSelection);
+                      m_windowSelection, m_quickCopy, m_moveDuringDrag);
 }
 
 void ShortcutSheetLayer::mousePressEvent(QMouseEvent *event)
@@ -228,14 +231,19 @@ void ShortcutSheetLayer::mousePressEvent(QMouseEvent *event)
     emit closed();
 }
 
-void drawShortcutSheet(QPainter &painter, const QRect &monitorRect, bool windowSelection)
+void drawShortcutSheet(QPainter &painter, const QRect &monitorRect,
+                       bool windowSelection, bool quickCopy, bool moveDuringDrag)
 {
     using TM = TranslationManager;
 
     Section selection{TM::tr("sheetSectionSelection"), {
         {{TM::tr("keyDrag")}, TM::tr("sheetSelectArea")},
-        {{TM::tr("keyDoubleClick")}, TM::tr("sheetSelectScreen")},
     }};
+    if (quickCopy)
+        selection.rows.append({{TM::tr("keyCtrlDrag")}, TM::tr("sheetQuickCopy")});
+    if (moveDuringDrag)
+        selection.rows.append({{TM::tr("keySpace")}, TM::tr("sheetMoveDuringDrag")});
+    selection.rows.append({{TM::tr("keyDoubleClick")}, TM::tr("sheetSelectScreen")});
     if (windowSelection)
         selection.rows.prepend({{TM::tr("keyClick")}, TM::tr("sheetSelectWindow")});
     const QString copyKey = shortcut("actionCopy", "Ctrl+C");
@@ -243,11 +251,10 @@ void drawShortcutSheet(QPainter &painter, const QRect &monitorRect, bool windowS
                                              : QStringList{QStringLiteral("Enter"), copyKey},
                            TM::captureHintCopy()});
     addShortcut(selection.rows, "actionSave", "Ctrl+S", TM::captureHintSave());
+    addShortcut(selection.rows, "actionSaveAs", "Ctrl+Shift+S", TM::pinnedSave());
     addShortcut(selection.rows, "actionPin", "Ctrl+P", plainName(TM::actionPin()));
     addShortcut(selection.rows, "actionLock", "K", plainName(TM::actionLock()));
     const QString arrows = QStringLiteral("\u2190\u2191\u2193\u2192");
-    selection.rows.append({{arrows}, TM::tr("sheetNudgeSelection")});
-    selection.rows.append({{QStringLiteral("Ctrl+") + arrows}, TM::tr("sheetResizeSelection")});
     selection.rows.append({{QStringLiteral("Esc")}, TM::tr("sheetCancel")});
     selection.rows.append({{TM::tr("keyRightClick")}, TM::tr("sheetStepBack")});
     selection.rows.append({{TM::tr("keyDoubleClick")}, TM::tr("sheetResetSelection")});
@@ -292,6 +299,8 @@ void drawShortcutSheet(QPainter &painter, const QRect &monitorRect, bool windowS
     addShortcut(editing.rows, "actionRedo", "Ctrl+Shift+Z", plainName(TM::toolRedo()));
     editing.rows.append({{QStringLiteral("Del")}, TM::tr("sheetDeleteSelected")});
     editing.rows.append({{TM::tr("keyCtrlClick")}, TM::tr("sheetMoveObject")});
+    editing.rows.append({{arrows}, TM::tr("sheetNudgeSelection")});
+    editing.rows.append({{QStringLiteral("Ctrl+") + arrows}, TM::tr("sheetResizeSelection")});
     editing.rows.append({{arrows}, TM::tr("sheetNudgeObject")});
     editing.rows.append({{TM::tr("keyShiftDrag")}, TM::tr("sheetStraight")});
     editing.rows.append({{TM::tr("keyAltDrag")}, TM::tr("sheetFromCenter")});

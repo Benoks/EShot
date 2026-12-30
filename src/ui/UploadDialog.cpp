@@ -1,6 +1,5 @@
 #include "UploadDialog.h"
 #include "core/ImageUploader.h"
-#include "core/CatboxUploader.h"
 #include "core/TranslationManager.h"
 #include "ThemeColors.h"
 #include <QVBoxLayout>
@@ -12,7 +11,6 @@
 #include <QDesktopServices>
 #include <QUrl>
 #include <QGroupBox>
-#include <QPointer>
 #include <QShowEvent>
 #include <QStackedWidget>
 #include <QListWidget>
@@ -20,7 +18,10 @@
 #include <QBuffer>
 #include <QLocale>
 
-UploadDialog::UploadDialog(QWidget *parent) : QDialog(parent)
+UploadDialog::UploadDialog(QWidget *parent, QSettings *settings, const QString &historyFile)
+    : QDialog(parent)
+    , m_settings(settings ? settings : new QSettings("EShot", "EShot", this))
+    , m_history(historyFile)
 {
     setWindowTitle(TranslationManager::uploadTitle());
     setWindowIcon(QIcon(":/icons/pen.svg"));
@@ -72,6 +73,7 @@ UploadDialog::UploadDialog(QWidget *parent) : QDialog(parent)
     auto *btnRow = new QHBoxLayout();
     m_uploadBtn = new QPushButton(TranslationManager::upload(), this);
     m_statusLabel = new QLabel(this);
+    m_statusLabel->setWordWrap(true);
     btnRow->addWidget(m_uploadBtn);
     btnRow->addWidget(m_statusLabel, 1);
     layout->addLayout(btnRow);
@@ -135,7 +137,8 @@ UploadDialog::UploadDialog(QWidget *parent) : QDialog(parent)
     outer->addLayout(bottomRow);
 
     connect(m_providerCombo, qOverload<int>(&QComboBox::currentIndexChanged),
-            this, &UploadDialog::onProviderChanged);
+            this, &UploadDialog::rebuildUploader);
+    connect(m_authEdit, &QLineEdit::textChanged, this, &UploadDialog::updateSaveAuthButton);
     connect(m_uploadBtn, &QPushButton::clicked, this, &UploadDialog::onUploadClicked);
     connect(m_copyLinkBtn, &QPushButton::clicked, this, &UploadDialog::onCopyLink);
     connect(m_openLinkBtn, &QPushButton::clicked, this, &UploadDialog::onOpenLink);
@@ -162,15 +165,20 @@ UploadDialog::UploadDialog(QWidget *parent) : QDialog(parent)
     connect(m_historyRemoveBtn, &QPushButton::clicked, this, [this] {
         if (!currentHistoryEntry()) return;
         const int row = m_historyList->currentRow();
-        m_history.remove(row);
+        if (!m_history.remove(row)) {
+            QMessageBox::warning(this, windowTitle(), TranslationManager::tr("historyWriteFailed"));
+            return;
+        }
         refreshHistory();
         m_historyList->setCurrentRow(qMin(row, int(m_history.entries().size()) - 1));
     });
 
-    QSettings s("EShot", "EShot");
-    int provIdx = m_providerCombo->findData(s.value("uploadProvider", 0).toInt());
-    if (provIdx < 0) provIdx = 0;
-    m_providerCombo->setCurrentIndex(provIdx);
+    // An obsolete preference must never silently send an image to a new host.
+    bool valid = false;
+    const int stored = m_settings->value("uploadProvider", 0).toInt(&valid);
+    const QSignalBlocker blocker(m_providerCombo);
+    m_providerCombo->setPlaceholderText(TranslationManager::tr("chooseUploadProvider"));
+    m_providerCombo->setCurrentIndex(valid ? m_providerCombo->findData(stored) : -1);
     rebuildUploader();
 }
 
@@ -184,7 +192,6 @@ UploadDialog::~UploadDialog()
 void UploadDialog::setImage(const QPixmap &pixmap)
 {
     m_pixmap = pixmap;
-    if (m_uploader) m_uploader->setImage(pixmap);
 }
 
 void UploadDialog::showEvent(QShowEvent *event)
@@ -192,8 +199,7 @@ void UploadDialog::showEvent(QShowEvent *event)
     QDialog::showEvent(event);
     if (m_autoUploadTried) return;
     m_autoUploadTried = true;
-    // Start right away unless the service still needs a credential typed in.
-    if (m_uploader && !m_pixmap.isNull()
+    if (m_uploader && !m_uploader->authReadFailed() && !m_pixmap.isNull()
         && (!m_uploader->authRequired() || !m_uploader->authValue().isEmpty()))
         onUploadClicked();
 }
@@ -201,25 +207,40 @@ void UploadDialog::showEvent(QShowEvent *event)
 void UploadDialog::setBusy(bool busy)
 {
     m_uploadBtn->setEnabled(!busy);
-    m_saveAuthBtn->setEnabled(!busy);
+    m_authEdit->setEnabled(!busy);
+    updateSaveAuthButton();
     m_providerCombo->setEnabled(!busy);
 }
 
-void UploadDialog::onProviderChanged(int index)
+void UploadDialog::clearResult()
 {
-    QSettings s("EShot", "EShot");
-    s.setValue("uploadProvider", m_providerCombo->itemData(index));
-    rebuildUploader();
+    m_linkEdit->clear();
+    m_deleteEdit->clear();
+    m_deleteEdit->hide();
+    m_copyLinkBtn->setEnabled(false);
+    m_openLinkBtn->setEnabled(false);
 }
 
 void UploadDialog::rebuildUploader()
 {
+    clearResult();
+    m_uploadBtn->setText(TranslationManager::upload());
+    m_authSaveFailed = false;
     if (m_uploader) {
+        m_uploader->disconnect(this);
         m_uploader->cancel();
         m_uploader->deleteLater();
         m_uploader = nullptr;
     }
 
+    const bool selected = m_providerCombo->currentIndex() >= 0;
+    m_uploadBtn->setEnabled(selected);
+    if (!selected) {
+        m_authBox->hide();
+        m_statusLabel->setText(TranslationManager::tr("chooseUploadProvider"));
+        return;
+    }
+    m_statusLabel->clear();
     auto provider = static_cast<ImageUploader::Provider>(m_providerCombo->currentData().toInt());
     m_uploader = ImageUploader::create(provider, this);
     if (!m_uploader) {
@@ -227,21 +248,14 @@ void UploadDialog::rebuildUploader()
         return;
     }
 
-    QPointer<UploadDialog> self(this);
     connect(m_uploader, &ImageUploader::uploading, this, &UploadDialog::onUploading);
-    connect(m_uploader, &ImageUploader::succeeded, this,
-            [self](const QString &url, const QString &del) {
-        if (self) self->onSucceeded(url, del);
-    });
-    connect(m_uploader, &ImageUploader::failed, this,
-            [self](const QString &reason) {
-        if (self) self->onFailed(reason);
-    });
+    connect(m_uploader, &ImageUploader::succeeded, this, &UploadDialog::onSucceeded);
+    connect(m_uploader, &ImageUploader::failed, this, &UploadDialog::onFailed);
 
-    if (!m_pixmap.isNull()) {
-        m_uploader->setImage(m_pixmap);
-    }
     rebuildAuthSection();
+    updateSaveAuthButton();
+    if (m_uploader->authReadFailed())
+        m_statusLabel->setText(TranslationManager::tr("uploadAuthReadFailed"));
 }
 
 void UploadDialog::rebuildAuthSection()
@@ -290,14 +304,26 @@ void UploadDialog::updateAuthHelp()
     m_authHelpLabel->setVisible(!text.isEmpty());
 }
 
+bool UploadDialog::authChanged() const
+{
+    return m_uploader && m_uploader->needsAuth()
+        && m_authEdit->text().trimmed() != m_uploader->authValue();
+}
+
+void UploadDialog::updateSaveAuthButton()
+{
+    m_saveAuthBtn->setEnabled(m_authEdit->isEnabled() && (authChanged() || m_authSaveFailed));
+}
+
 void UploadDialog::onSaveAuth()
 {
-    if (!m_uploader) return;
-    const bool stored = m_uploader->setAuthValue(m_authEdit->text());
+    if (!m_uploader || (!authChanged() && !m_authSaveFailed)) return;
+    m_authSaveFailed = !m_uploader->setAuthValue(m_authEdit->text());
     m_authEdit->setText(m_uploader->authValue());
+    updateSaveAuthButton();
     // Without a working keyring the value only lasts for this session.
-    m_statusLabel->setText(stored ? TranslationManager::uploadAuthSaved()
-                                  : TranslationManager::uploadAuthSaveFailed());
+    m_statusLabel->setText(m_authSaveFailed ? TranslationManager::uploadAuthSaveFailed()
+                                            : TranslationManager::uploadAuthSaved());
 }
 
 void UploadDialog::onUploadClicked()
@@ -307,15 +333,13 @@ void UploadDialog::onUploadClicked()
         m_statusLabel->setText(TranslationManager::uploadFailed());
         return;
     }
-    m_linkEdit->clear();
-    m_deleteEdit->clear();
-    m_copyLinkBtn->setEnabled(false);
-    m_openLinkBtn->setEnabled(false);
-    if (m_uploader->needsAuth()) {
-        m_uploader->setAuthValue(m_authEdit->text());
-        m_authEdit->setText(m_uploader->authValue());
+    clearResult();
+    if (authChanged())
+        onSaveAuth();
+    if (!m_uploader->setImage(m_pixmap)) {
+        onFailed(TranslationManager::uploadErrorCannotReadImage());
+        return;
     }
-    m_uploader->setImage(m_pixmap);
     m_uploader->upload();
 }
 
@@ -328,6 +352,8 @@ void UploadDialog::onUploading()
 void UploadDialog::onSucceeded(const QString &url, const QString &deleteUrl)
 {
     setBusy(false);
+    // Browsing the provider list must not redirect the next automatic upload.
+    m_settings->setValue("uploadProvider", static_cast<int>(m_uploader->provider()));
     m_linkEdit->setText(url);
     m_deleteEdit->setText(deleteUrl);
     m_deleteEdit->setVisible(!deleteUrl.isEmpty());
@@ -346,8 +372,12 @@ void UploadDialog::onSucceeded(const QString &url, const QString &deleteUrl)
     QBuffer thumbnail(&entry.thumbnailPng);
     thumbnail.open(QIODevice::WriteOnly);
     m_pixmap.scaled(64, 64, Qt::KeepAspectRatio, Qt::SmoothTransformation).save(&thumbnail, "PNG");
-    m_history.add(entry);
-    refreshHistory();
+    if (!m_history.add(entry))
+        m_statusLabel->setText(TranslationManager::uploadLinkCopied() + QStringLiteral(" - ")
+                               + TranslationManager::tr("historyWriteFailed"));
+    // Opening the history page already repopulates it, including expiry labels.
+    if (m_pages->currentIndex() == 1)
+        refreshHistory();
 }
 
 void UploadDialog::onFailed(const QString &reason)
@@ -392,7 +422,10 @@ void UploadDialog::onClearHistory()
                               QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
         != QMessageBox::Yes)
         return;
-    m_history.clear();
+    if (!m_history.clear()) {
+        QMessageBox::warning(this, windowTitle(), TranslationManager::tr("historyWriteFailed"));
+        return;
+    }
     refreshHistory();
 }
 

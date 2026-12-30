@@ -35,7 +35,6 @@ private:
     void requestOcr();
     void finishOcrRun();
     void populateLanguages();
-    bool isLanguageInstalled(const QString &tag) const;
     int firstInstalledLanguageIndex() const;
 
     QPixmap m_pixmap;

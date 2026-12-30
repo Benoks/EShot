@@ -4,17 +4,16 @@
 #include "TranslationManager.h"
 #include <QProcess>
 #include <QProcessEnvironment>
-#include <QFile>
 #include <QFileInfo>
 #include <QDir>
 #include <QStandardPaths>
 #include <QCoreApplication>
 #include <QHash>
-#include <QPointer>
-#include <QDateTime>
+#include <QTimer>
+#include "TemporaryImage.h"
 #include <QDebug>
 #include <QPixmap>
-#include <atomic>
+#include <utility>
 
 QString OcrEngine::tesseractPath() {
     QStringList candidates;
@@ -38,8 +37,7 @@ QString OcrEngine::tesseractPath() {
     return QString();
 }
 
-QString OcrEngine::tessdataDir() {
-    const QString exe = tesseractPath();
+static QString findTessdataDir(const QString &exe) {
     if (exe.isEmpty()) return QString();
 
     const QString environmentPath = QProcessEnvironment::systemEnvironment().value(
@@ -79,6 +77,11 @@ QString OcrEngine::tessdataDir() {
         if (QFileInfo::exists(path)) return path;
     }
     return QString();
+}
+
+QString OcrEngine::tessdataDir()
+{
+    return findTessdataDir(tesseractPath());
 }
 
 QString OcrEngine::mapLanguageTag(const QString &bcp47) {
@@ -127,15 +130,32 @@ OcrEngine::OcrEngine(QObject *parent) : QObject(parent) {}
 
 OcrEngine::~OcrEngine()
 {
-    if (m_proc) {
-        disconnect(m_proc, nullptr, this, nullptr);
-        m_proc->kill();
-        m_proc->waitForFinished(2000);
+    stopProcess();
+}
+
+void OcrEngine::stopProcess()
+{
+    auto *process = std::exchange(m_proc, nullptr);
+    if (!process)
+        return;
+    process->disconnect(this);
+    if (process->state() == QProcess::NotRunning) {
+        process->deleteLater();
+        return;
     }
-    for (const QString &p : std::as_const(m_pendingFiles)) {
-        if (!p.isEmpty() && QFile::exists(p)) QFile::remove(p);
-    }
-    m_pendingFiles.clear();
+
+    // Keep the file until Tesseract has exited. Destroying a running QProcess
+    // here would block the dialog's close event while waiting for the child.
+    process->setParent(QCoreApplication::instance());
+    connect(process, &QObject::destroyed, [image = m_inputImage]() { Q_UNUSED(image); });
+    connect(process, &QProcess::finished, process, &QObject::deleteLater);
+    connect(process, &QProcess::errorOccurred, process, [process](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart)
+            process->deleteLater();
+    });
+    if (process->state() == QProcess::Starting)
+        connect(process, &QProcess::started, process, &QProcess::kill);
+    process->kill();
 }
 
 void OcrEngine::recognize(const QPixmap &pixmap, const QString &languageTag,
@@ -145,188 +165,126 @@ void OcrEngine::recognize(const QPixmap &pixmap, const QString &languageTag,
         return;
     }
 
-    if (m_proc && m_proc->state() != QProcess::NotRunning) {
+    if (m_inputImage) {
         emit failed(TranslationManager::tr("ocrErrorAlreadyRunning"));
         return;
     }
 
-    const QString exe = tesseractPath();
-    if (exe.isEmpty() || !QFileInfo::exists(exe)) {
+    m_executable = tesseractPath();
+    if (m_executable.isEmpty() || !QFileInfo::exists(m_executable)) {
         emit failed(TranslationManager::tr("ocrErrorEngineMissing"));
         return;
     }
 
-    QString tempDir = QStandardPaths::writableLocation(QStandardPaths::TempLocation);
-    if (tempDir.isEmpty()) tempDir = QDir::tempPath();
-    QDir().mkpath(tempDir);
-
-    const QString unique = QStringLiteral("%1_%2")
-        .arg(QCoreApplication::applicationPid())
-        .arg(QDateTime::currentMSecsSinceEpoch());
-    const QString baseName = QStringLiteral("eshot_ocr_%1").arg(unique);
-    const QString imagePath = QDir(tempDir).filePath(baseName + QStringLiteral(".png"));
-    if (!pixmap.save(imagePath, "PNG")) {
+    m_inputImage = saveTemporaryImage(pixmap, QStringLiteral("eshot_ocr_XXXXXX.png"), "PNG");
+    if (!m_inputImage) {
         emit failed(TranslationManager::tr("ocrErrorTempImage"));
         return;
     }
-    m_pendingFiles.insert(imagePath);
-
-    const QString td = tessdataDir();
-    if (languageTag.compare(QStringLiteral("auto"), Qt::CaseInsensitive) == 0) {
-        QString preferred = mapLanguageTag(preferredLanguageTag);
-        if (preferredLanguageTag.trimmed().isEmpty())
-            preferred = QStringLiteral("eng");
-        startAutomaticRecognition(imagePath, td, preferred);
-    } else {
-        startRecognitionProcess(imagePath, td, mapLanguageTag(languageTag));
-    }
+    m_tessdata = findTessdataDir(m_executable);
+    if (languageTag.compare(QStringLiteral("auto"), Qt::CaseInsensitive) == 0)
+        startAutomaticRecognition(mapLanguageTag(preferredLanguageTag.trimmed()));
+    else
+        startPass(mapLanguageTag(languageTag));
 }
 
-void OcrEngine::startAutomaticRecognition(const QString &imagePath,
-                                          const QString &tessdataDirectory,
-                                          const QString &preferredLanguage)
+void OcrEngine::startAutomaticRecognition(const QString &preferredLanguage)
 {
-    const QStringList installed = installedOcrLanguageCodes(tessdataDirectory);
+    const QStringList installed = installedOcrLanguageCodes(m_tessdata);
     if (installed.isEmpty()) {
-        failAndRemoveImage(imagePath, TranslationManager::tr("ocrErrorNoLanguagePacks"));
+        failAndRemoveImage(TranslationManager::tr("ocrErrorNoLanguagePacks"));
         return;
     }
 
-    auto continueWithScript = [this, imagePath, tessdataDirectory, installed,
-                               preferredLanguage](const QString &script) {
-        const QString languages = automaticOcrLanguageArgument(
-            installed, script, preferredLanguage);
-        qInfo() << "[EShot] OCR automatic selection script=" << script
-                << "languages=" << languages;
-        startRecognitionProcess(imagePath, tessdataDirectory, languages);
+    auto continueWithScript = [this, installed, preferredLanguage](const QString &script) {
+        startPass(automaticOcrLanguageArgument(installed, script, preferredLanguage));
     };
-
-    if (!ocrScriptDetectionAvailable(tessdataDirectory)) {
-        qInfo() << "[EShot] OCR script detection data is unavailable; using preferred fallback";
-        continueWithScript(QString());
-        return;
-    }
-
-    m_proc = new QProcess(this);
-    m_proc->setProcessChannelMode(QProcess::SeparateChannels);
-    connect(m_proc, &QProcess::errorOccurred, this, [](QProcess::ProcessError error) {
-        qWarning() << "[EShot] OCR script detection process error:" << error;
-    });
-    connect(m_proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
-            this, [this, continueWithScript](int exitCode, QProcess::ExitStatus status) {
-        const QString output = QString::fromUtf8(m_proc->readAllStandardOutput())
-            + QLatin1Char('\n')
-            + QString::fromUtf8(m_proc->readAllStandardError());
-        const QString script = ocrScriptFromOsdOutput(output);
-        qInfo() << "[EShot] OCR script detection finished exit=" << exitCode
-                << "status=" << status << "script=" << script;
-        m_proc->deleteLater();
-        m_proc = nullptr;
-        continueWithScript(script);
-    });
-
-    QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
-    if (!tessdataDirectory.isEmpty())
-        environment.insert(QStringLiteral("TESSDATA_PREFIX"), tessdataDirectory);
-    m_proc->setProcessEnvironment(environment);
-
-    QStringList arguments{
-        QDir::toNativeSeparators(imagePath), QStringLiteral("stdout"),
-        QStringLiteral("-l"), QStringLiteral("osd"),
-        QStringLiteral("--psm"), QStringLiteral("0")
-    };
-    if (!tessdataDirectory.isEmpty())
-        arguments << QStringLiteral("--tessdata-dir")
-                  << QDir::toNativeSeparators(tessdataDirectory);
-    m_proc->start(tesseractPath(), arguments);
-    // Starting Tesseract is normally immediate, but cold AppImages and slow
-    // network-mounted home directories can legitimately take longer. This is
-    // an error path only, so retain the reliable startup allowance.
-    if (!m_proc->waitForStarted(10000)) {
-        qWarning() << "[EShot] OCR script detection could not start:" << m_proc->errorString();
-        if (m_proc->state() != QProcess::NotRunning)
-            m_proc->kill();
-        m_proc->deleteLater();
-        m_proc = nullptr;
-        continueWithScript(QString());
-    }
+    if (ocrScriptDetectionAvailable(m_tessdata))
+        startPass(QStringLiteral("osd"), continueWithScript);
+    else
+        continueWithScript({});
 }
 
-void OcrEngine::startRecognitionProcess(const QString &imagePath,
-                                        const QString &tessdataDirectory,
-                                        const QString &languageArgument)
+void OcrEngine::startPass(const QString &languages,
+                          const std::function<void(const QString &)> &scriptDetected)
 {
-    if (languageArgument.trimmed().isEmpty()) {
-        failAndRemoveImage(imagePath, TranslationManager::tr("ocrErrorNoUsableLanguagePack"));
+    if (languages.trimmed().isEmpty()) {
+        failAndRemoveImage(TranslationManager::tr("ocrErrorNoUsableLanguagePack"));
         return;
     }
 
-    emit languageResolved(languageArgument);
-    m_proc = new QProcess(this);
-    m_proc->setProcessChannelMode(QProcess::SeparateChannels);
+    if (!scriptDetected)
+        emit languageResolved(languages);
+    auto *process = new QProcess(this);
+    m_proc = process;
+    QStringList args{QDir::toNativeSeparators(m_inputImage->fileName()), QStringLiteral("stdout"),
+                     QStringLiteral("-l"), languages, QStringLiteral("--psm"),
+                     scriptDetected ? QStringLiteral("0") : QStringLiteral("6")};
+    if (!m_tessdata.isEmpty()) {
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("TESSDATA_PREFIX"), m_tessdata);
+        process->setProcessEnvironment(env);
+        args << QStringLiteral("--tessdata-dir") << QDir::toNativeSeparators(m_tessdata);
+    }
 
-    QPointer<OcrEngine> self(this);
-    connect(m_proc, &QProcess::errorOccurred, this, [self](QProcess::ProcessError err) {
-        if (!self) return;
-        qWarning() << "[EShot] OCR process error:" << err;
+    // Keep the cold-start allowance separate from recognition time. Detection
+    // is optional, so its errors and timeouts fall back to the preferred script.
+    auto *deadline = new QTimer(process);
+    deadline->setSingleShot(true);
+    connect(process, &QProcess::started, deadline, [deadline, detection = bool(scriptDetected)] {
+        deadline->start(detection ? 15000 : 120000);
     });
-
-    connect(m_proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
-            this, [this, self, imagePath](int exitCode, QProcess::ExitStatus status) {
-        if (!self) {
-            if (QFile::exists(imagePath)) QFile::remove(imagePath);
+    const auto failPass = [this, process, deadline, scriptDetected](const QString &reason) {
+        if (m_proc != process)
+            return;
+        deadline->stop();
+        stopProcess();
+        if (scriptDetected)
+            scriptDetected({});
+        else
+            failAndRemoveImage(reason);
+    };
+    connect(deadline, &QTimer::timeout, this, [failPass] {
+        failPass(TranslationManager::tr("ocrErrorTimedOut"));
+    });
+    connect(process, &QProcess::errorOccurred, this, [process, failPass](QProcess::ProcessError err) {
+        // A crashed process also emits finished. FailedToStart does not.
+        if (err == QProcess::FailedToStart)
+            failPass(TranslationManager::tr("ocrErrorCannotStart") + process->errorString());
+    });
+    connect(process, &QProcess::finished, this,
+            [this, process, deadline, scriptDetected](int exitCode, QProcess::ExitStatus status) {
+        if (m_proc != process)
+            return;
+        deadline->stop();
+        const QString outText = QString::fromUtf8(process->readAllStandardOutput()).trimmed();
+        const QString errText = QString::fromUtf8(process->readAllStandardError()).trimmed();
+        m_proc = nullptr;
+        process->deleteLater();
+        if (scriptDetected) {
+            scriptDetected(ocrScriptFromOsdOutput(outText + QLatin1Char('\n') + errText));
             return;
         }
-        const QString outText = QString::fromUtf8(m_proc->readAllStandardOutput()).trimmed();
-        const QString errText = QString::fromUtf8(m_proc->readAllStandardError()).trimmed();
-        QFile::remove(imagePath);
-        m_pendingFiles.remove(imagePath);
-        m_proc->deleteLater();
-        m_proc = nullptr;
 
+        m_inputImage.reset();
         if (status != QProcess::NormalExit || exitCode != 0) {
             QString detail = !errText.isEmpty() ? errText : outText;
             if (detail.isEmpty()) detail = QStringLiteral("tesseract exit %1").arg(exitCode);
             qWarning() << "[EShot] OCR tesseract failed:" << detail << "exit=" << exitCode;
             emit failed(QStringLiteral("Tesseract: ") + detail.left(400));
-            return;
-        }
-        if (outText.isEmpty()) {
+        } else if (outText.isEmpty()) {
             emit failed(TranslationManager::ocrEmpty());
-            return;
+        } else {
+            emit textReady(outText);
         }
-        emit textReady(outText);
     });
 
-    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-    if (!tessdataDirectory.isEmpty())
-        env.insert(QStringLiteral("TESSDATA_PREFIX"), tessdataDirectory);
-    m_proc->setProcessEnvironment(env);
-
-    QStringList args;
-    args << QDir::toNativeSeparators(imagePath)
-         << QStringLiteral("stdout")
-         << QStringLiteral("-l") << languageArgument
-         << QStringLiteral("--psm") << QStringLiteral("6");
-    if (!tessdataDirectory.isEmpty()) {
-        args << QStringLiteral("--tessdata-dir")
-             << QDir::toNativeSeparators(tessdataDirectory);
-    }
-
-    m_proc->start(tesseractPath(), args);
-    if (!m_proc->waitForStarted(10000)) {
-        QString errStr = m_proc->errorString();
-        if (m_proc->state() != QProcess::NotRunning)
-            m_proc->kill();
-        m_proc->deleteLater();
-        m_proc = nullptr;
-        failAndRemoveImage(imagePath, TranslationManager::tr("ocrErrorCannotStart") + errStr);
-    }
+    deadline->start(10000);
+    process->start(m_executable, args);
 }
 
-void OcrEngine::failAndRemoveImage(const QString &imagePath, const QString &reason)
+void OcrEngine::failAndRemoveImage(const QString &reason)
 {
-    QFile::remove(imagePath);
-    m_pendingFiles.remove(imagePath);
+    m_inputImage.reset();
     emit failed(reason);
 }

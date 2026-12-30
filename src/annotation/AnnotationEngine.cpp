@@ -1,15 +1,11 @@
 #include "AnnotationEngine.h"
+#include "TextAnnotationPaint.h"
 #include "ImageEffects.h"
 #include <QPainter>
 #include <QPainterPath>
 #include <QImage>
 #include <QtMath>
-#include <climits>
 #include <QTextDocument>
-#include <QAbstractTextDocumentLayout>
-#include <QTextBlock>
-#include <QTextCursor>
-#include <QTextCharFormat>
 #include <QTransform>
 
 namespace {
@@ -64,6 +60,17 @@ bool supportsFill(AnnotationEngine::Tool tool)
     return tool == AnnotationEngine::Rectangle || tool == AnnotationEngine::Circle;
 }
 
+bool supportsBlurIntensity(AnnotationEngine::Tool tool)
+{
+    return tool == AnnotationEngine::Blur || tool == AnnotationEngine::Pixelate;
+}
+
+bool supportsPenWidth(AnnotationEngine::Tool tool)
+{
+    return tool != AnnotationEngine::None && tool != AnnotationEngine::Text
+        && !supportsBlurIntensity(tool) && tool != AnnotationEngine::Eraser;
+}
+
 // Direction of a box handle from the centre: -1, 0 or 1 per axis.
 QPoint boxHandleSign(AnnotationEngine::ShapeHandle handle)
 {
@@ -96,14 +103,24 @@ bool pointTooClose(const QPoint &a, const QPoint &b)
     return dx * dx + dy * dy < 4;
 }
 
+bool arrowHeadContains(const QPointF &start, const QPointF &tip, int width, const QPointF &point)
+{
+    const auto head = CounterGeometry::arrowHead(start, tip, width);
+    return QPolygonF({head.tip, head.left, head.right}).containsPoint(point, Qt::OddEvenFill);
+}
+
 // Line with EShot's filled arrowhead; used by the Arrow tool and counter pointers.
 void drawArrowShape(QPainter *painter, const QPointF &start, const QPointF &end,
                     const QColor &color, int penWidth)
 {
-    painter->setPen(QPen(color, penWidth, Qt::SolidLine, Qt::RoundCap));
-    painter->setBrush(Qt::NoBrush);
-    painter->drawLine(start, end);
     const CounterGeometry::ArrowHead head = CounterGeometry::arrowHead(start, end, penWidth);
+    // Keep the round cap inside the triangle. On short arrows the head
+    // already covers the start, so there is no shaft to draw.
+    const QPointF base = (head.left + head.right) / 2.0;
+    if (QPointF::dotProduct(base - start, end - start) > 0) {
+        painter->setPen(QPen(color, penWidth, Qt::SolidLine, Qt::RoundCap));
+        painter->drawLine(start, base);
+    }
     painter->setPen(Qt::NoPen);
     painter->setBrush(color);
     painter->drawPolygon(QPolygonF() << head.tip << head.left << head.right);
@@ -140,7 +157,32 @@ void AnnotationEngine::setCurrentTool(Tool tool)
     m_currentTool = tool;
 }
 void AnnotationEngine::setColor(const QColor &color) { m_color = color; }
-void AnnotationEngine::setPenWidth(int width) { m_penWidth = qBound(1, width, 20); }
+void AnnotationEngine::setPenWidth(int width)
+{
+    m_penWidth = qBound(1, width, 20);
+    if (m_isDrawing)
+        m_currentAnnotation.penWidth = m_penWidth;
+}
+
+int AnnotationEngine::wheelStrokeWidth() const
+{
+    const bool selected = m_selectedIndex >= 0 && m_selectedIndex < m_annotations.size();
+    const Tool tool = selected ? m_annotations[m_selectedIndex].tool : m_currentTool;
+    if (!supportsPenWidth(tool) || tool == Counter)
+        return 0;
+    return selected ? m_annotations[m_selectedIndex].penWidth : m_penWidth;
+}
+
+int AnnotationEngine::selectedPenWidth() const
+{
+    return supportsPenWidth(toolOf(m_selectedIndex)) ? m_annotations[m_selectedIndex].penWidth : 0;
+}
+
+int AnnotationEngine::selectedBlurIntensity() const
+{
+    return supportsBlurIntensity(toolOf(m_selectedIndex)) ? m_annotations[m_selectedIndex].blurIntensity : 0;
+}
+
 void AnnotationEngine::setTextFontFamily(const QString &family)
 {
     if (!family.trimmed().isEmpty())
@@ -171,6 +213,8 @@ void AnnotationEngine::beginDraw(const QPoint &pos)
     m_currentAnnotation.blurIntensity = m_blurIntensity;
     m_currentAnnotation.filled = m_shapeFill && supportsFill(m_currentTool);
     m_currentAnnotation.points.append(pos);
+    if (m_currentTool == Pen || m_currentTool == Highlighter)
+        m_currentAnnotation.strokeBounds = QRect(pos, pos);
     m_drawAnchor = pos;
 
     if (m_currentTool == Counter) {
@@ -192,12 +236,15 @@ void AnnotationEngine::continueDraw(const QPoint &pos)
     } else if (m_currentTool == Pen && m_shiftHeld) {
         // Shift turns the stroke into a straight line from the press point.
         m_currentAnnotation.points = { m_drawAnchor, snappedToAngle(m_drawAnchor, pos) };
+        m_currentAnnotation.strokeBounds = boxFromCorners(m_drawAnchor, m_currentAnnotation.points.last());
     } else if (m_currentTool == Pen || m_currentTool == Highlighter) {
         const QPoint drawPoint = m_currentTool == Highlighter && m_shiftHeld
             ? constrainedHighlighterPoint(m_currentAnnotation.points.first(), pos)
             : pos;
-        if (!pointTooClose(m_currentAnnotation.points.last(), drawPoint))
+        if (!pointTooClose(m_currentAnnotation.points.last(), drawPoint)) {
             m_currentAnnotation.points.append(drawPoint);
+            m_currentAnnotation.strokeBounds |= QRect(drawPoint, drawPoint);
+        }
     } else {
         m_currentAnnotation.points = shapePoints(pos);
     }
@@ -236,36 +283,14 @@ void AnnotationEngine::endDraw(const QPoint &pos)
 {
     if (!m_isDrawing || m_currentTool == None) return;
 
+    continueDraw(pos);
     if (m_currentTool == Counter) {
-        updateCounterPointer(pos);
         m_annotations.append(m_currentAnnotation);
         m_counterValue = qMax(m_counterValue, m_currentAnnotation.counterValue);
         pushHistory(HistoryAction::Add, m_currentAnnotation, m_annotations.size() - 1);
         m_isDrawing = false;
         emit annotationAdded();
         return;
-    }
-
-    if (m_currentTool == Pen && m_shiftHeld) {
-        m_currentAnnotation.points = { m_drawAnchor, snappedToAngle(m_drawAnchor, pos) };
-    } else if (m_currentTool == Pen || m_currentTool == Highlighter) {
-        const QPoint drawPoint = m_currentTool == Highlighter && m_shiftHeld
-            ? constrainedHighlighterPoint(m_currentAnnotation.points.first(), pos)
-            : pos;
-        if (!pointTooClose(m_currentAnnotation.points.last(), drawPoint))
-            m_currentAnnotation.points.append(drawPoint);
-    } else {
-        m_currentAnnotation.points = shapePoints(pos);
-    }
-
-    // Bounding rect
-    if (!m_currentAnnotation.points.isEmpty()) {
-        int minX = INT_MAX, minY = INT_MAX, maxX = INT_MIN, maxY = INT_MIN;
-        for (const QPoint &p : m_currentAnnotation.points) {
-            minX = qMin(minX, p.x()); minY = qMin(minY, p.y());
-            maxX = qMax(maxX, p.x()); maxY = qMax(maxY, p.y());
-        }
-        m_currentAnnotation.boundingRect = QRect(minX, minY, maxX - minX, maxY - minY);
     }
 
     if (m_currentAnnotation.points.size() >= 2) {
@@ -287,14 +312,19 @@ void AnnotationEngine::render(QPainter *painter, const QPoint &offset)
     painter->setRenderHint(QPainter::Antialiasing, true);
     for (int i = 0; i < m_annotations.size(); ++i) {
         if (i != m_hiddenIndex)
-            drawAnnotation(painter, m_annotations[i], offset);
+            drawAnnotation(painter, m_annotations[i], offset,
+                           i == m_moveGestureIndex || i == m_shapeResizeIndex);
     }
     if (m_isDrawing)
-        drawAnnotation(painter, m_currentAnnotation, offset);
+        drawAnnotation(painter, m_currentAnnotation, offset, true);
+    if (!m_isDrawing && m_moveGestureIndex < 0 && m_shapeResizeIndex < 0) {
+        m_previewKey.clear();
+        m_previewPixmap = {};
+    }
     painter->restore();
 }
 
-void AnnotationEngine::drawAnnotation(QPainter *painter, const Annotation &ann, const QPoint &offset)
+void AnnotationEngine::drawAnnotation(QPainter *painter, const Annotation &ann, const QPoint &offset, bool preview)
 {
     if (ann.points.isEmpty()) return;
     painter->save();
@@ -384,41 +414,17 @@ void AnnotationEngine::drawAnnotation(QPainter *painter, const Annotation &ann, 
     case Pixelate: {
         if (ann.points.size() < 2) break;
         const QRect r = boxFromCorners(ann.points.first(), ann.points.last());
-        drawRedaction(painter, ann.tool, r, offset, ann.blurIntensity);
+        drawRedaction(painter, ann.tool, r, offset, ann.blurIntensity, preview);
         break;
     }
     case Text: {
         if (ann.text.isEmpty() || ann.points.isEmpty()) break;
-        QPoint tp = ann.points.first() + offset;
-        const std::shared_ptr<QTextDocument> doc = textDocument(ann, ann.color);
-
-        const QRect bg = textBaseBackgroundRect(ann).translated(offset);
-        painter->setPen(Qt::NoPen);
-        painter->setBrush(QColor(0, 0, 0, 120));
-        painter->save();
-        painter->translate(tp);
+        const auto doc = textDocument(ann);
+        painter->translate(ann.points.first() + offset);
         painter->scale(ann.textScaleX, ann.textScaleY);
-        painter->translate(-tp);
-        if (ann.textBackground == TextBox)
-            painter->drawRoundedRect(bg, 3, 3);
-        painter->translate(tp);
-        if (ann.textBackground == TextOutline) {
-            // A dark copy drawn around the text keeps it readable on light
-            // and dark screenshots without covering them with a box.
-            const std::shared_ptr<QTextDocument> outline = textDocument(ann, QColor(0, 0, 0, 220));
-            const qreal w = qMax<qreal>(1.5, doc->defaultFont().pointSizeF() / 12.0);
-            for (int dx = -1; dx <= 1; ++dx) {
-                for (int dy = -1; dy <= 1; ++dy) {
-                    if (dx == 0 && dy == 0)
-                        continue;
-                    painter->translate(dx * w, dy * w);
-                    outline->drawContents(painter);
-                    painter->translate(-dx * w, -dy * w);
-                }
-            }
-        }
-        doc->drawContents(painter);
-        painter->restore();
+        const QRect box = TextAnnotationPaint::backgroundRect(*doc);
+        TextAnnotationPaint::drawDecoration(*painter, *doc, ann.textBackground, box);
+        TextAnnotationPaint::drawText(*painter, *doc, ann.color);
         break;
     }
     case Counter: {
@@ -716,6 +722,7 @@ void AnnotationEngine::moveAnnotation(int index, const QPoint &delta)
     for (int i = 0; i < ann.points.size(); ++i) {
         ann.points[i] += delta;
     }
+    ann.strokeBounds.translate(delta);
     if (!m_moveGestureHistoryStarted
         || m_undoStack.isEmpty()
         || m_undoStack.size() != m_moveHistorySize
@@ -1067,7 +1074,7 @@ bool AnnotationEngine::setAnnotationPenWidth(int index, int width)
         return false;
     const Tool tool = m_annotations[index].tool;
     // Text has a font size; blur and pixelate have no outline.
-    if (tool == Text || tool == Blur || tool == Pixelate)
+    if (!supportsPenWidth(tool))
         return false;
     width = qBound(1, width, 20);
     if (m_annotations[index].penWidth == width)
@@ -1084,7 +1091,7 @@ bool AnnotationEngine::setAnnotationBlurIntensity(int index, int intensity)
         return false;
     const Tool tool = m_annotations[index].tool;
     intensity = qBound(4, intensity, 64);
-    if ((tool != Blur && tool != Pixelate) || m_annotations[index].blurIntensity == intensity)
+    if (!supportsBlurIntensity(tool) || m_annotations[index].blurIntensity == intensity)
         return false;
     Annotation updated = m_annotations[index];
     updated.blurIntensity = intensity;
@@ -1115,6 +1122,7 @@ int AnnotationEngine::duplicateAnnotation(int index, const QPoint &offset)
     Annotation copy = m_annotations[index];
     for (QPoint &point : copy.points)
         point += offset;
+    copy.strokeBounds.translate(offset);
     // A copied counter continues the numbering instead of repeating it.
     if (copy.tool == Counter) {
         copy.counterValue = nextCounterValue();
@@ -1124,6 +1132,26 @@ int AnnotationEngine::duplicateAnnotation(int index, const QPoint &offset)
     pushHistory(HistoryAction::Add, copy, m_annotations.size() - 1);
     emit annotationAdded();
     return m_annotations.size() - 1;
+}
+
+int AnnotationEngine::duplicateInSelection(int index, const QRect &selection)
+{
+    const QRect bounds = boundingRectOf(index);
+    if (bounds.isEmpty() || selection.isEmpty())
+        return -1;
+    const QRect painted = paintedBoundsOf(index);
+    // Prefer down/right, switching each axis independently near the edge.
+    // The repaint margin may itself exceed a small selection. In that case
+    // keep the rotated object inside wherever it fits.
+    const auto step = [](int paintedBefore, int paintedAfter, int before, int after) {
+        const int offset = paintedAfter < 16 && paintedBefore > paintedAfter ? -16 : 16;
+        return -before <= after ? qBound(-before, offset, after) : offset;
+    };
+    const int dx = step(painted.left() - selection.left(), selection.right() - painted.right(),
+                        bounds.left() - selection.left(), selection.right() - bounds.right());
+    const int dy = step(painted.top() - selection.top(), selection.bottom() - painted.bottom(),
+                        bounds.top() - selection.top(), selection.bottom() - bounds.bottom());
+    return duplicateAnnotation(index, QPoint(dx, dy));
 }
 
 void AnnotationEngine::setSelectedIndex(int index)
@@ -1181,21 +1209,10 @@ QRect AnnotationEngine::rawAnnotationBounds(const Annotation &ann, int padding) 
                                                      ann.points[1], ann.penWidth)
                           .toAlignedRect();
         }
-    } else if (ann.tool == Blur || ann.tool == Pixelate || ann.tool == SemiRect || ann.tool == Rectangle || ann.tool == Circle || ann.tool == Line || ann.tool == Arrow) {
-        if (ann.points.size() < 2)
-            bounds = QRect(ann.points.first(), QSize(1, 1));
-        else {
-            bounds = boxFromCorners(ann.points.first(), ann.points.last());
-        }
-    } else if (ann.points.size() == 1) {
-        bounds = QRect(ann.points.first(), QSize(1, 1));
+    } else if (ann.tool == Pen || ann.tool == Highlighter) {
+        bounds = ann.strokeBounds;
     } else {
-        int minX = INT_MAX, minY = INT_MAX, maxX = INT_MIN, maxY = INT_MIN;
-        for (const QPoint &p : ann.points) {
-            minX = qMin(minX, p.x()); minY = qMin(minY, p.y());
-            maxX = qMax(maxX, p.x()); maxY = qMax(maxY, p.y());
-        }
-        bounds = QRect(QPoint(minX, minY), QPoint(maxX, maxY)).normalized();
+        bounds = boxFromCorners(ann.points.first(), ann.points.last());
     }
     bounds.adjust(-padding, -padding, padding, padding);
     return bounds;
@@ -1206,19 +1223,16 @@ QRect AnnotationEngine::textBaseBackgroundRect(const Annotation &ann) const
     if (ann.tool != Text || ann.points.isEmpty() || ann.text.isEmpty())
         return QRect();
 
-    // The colour does not change the layout, so the painted document is reused.
-    const QSize documentSize = textDocument(ann, ann.color)->size().toSize();
-    return QRect(ann.points.first() - QPoint(4, 4), documentSize + QSize(8, 8));
+    return TextAnnotationPaint::backgroundRect(*textDocument(ann)).translated(ann.points.first());
 }
 
-std::shared_ptr<QTextDocument> AnnotationEngine::textDocument(const Annotation &ann,
-                                                              const QColor &color) const
+std::shared_ptr<QTextDocument> AnnotationEngine::textDocument(const Annotation &ann) const
 {
     const QString family = ann.fontFamily.isEmpty() ? QStringLiteral("Segoe UI") : ann.fontFamily;
     const int size = qBound(8, ann.fontSize, 72);
     const QChar sep(0x1f);
     const QString key = family + sep + QString::number(size) + sep + QString::number(ann.textBold)
-        + sep + color.name(QColor::HexArgb) + sep + ann.text;
+        + sep + ann.text;
     if (const auto cached = m_textDocuments.constFind(key); cached != m_textDocuments.constEnd())
         return cached.value();
 
@@ -1227,11 +1241,6 @@ std::shared_ptr<QTextDocument> AnnotationEngine::textDocument(const Annotation &
     auto doc = std::make_shared<QTextDocument>();
     doc->setDefaultFont(font);
     doc->setPlainText(ann.text);
-    QTextCursor cursor(doc.get());
-    cursor.select(QTextCursor::Document);
-    QTextCharFormat fmt;
-    fmt.setForeground(color);
-    cursor.mergeCharFormat(fmt);
     doc->size(); // lay it out once here, not on the next paint
 
     if (m_textDocuments.size() > 64)
@@ -1311,7 +1320,9 @@ bool AnnotationEngine::annotationContainsPoint(const Annotation &ann, const QPoi
     case Arrow:
         if (ann.points.size() < 2)
             return rawAnnotationBounds(ann, tolerance).contains(hitPos);
-        return distanceToSegment(hitPos, ann.points.first(), ann.points.last()) <= tolerance;
+        return distanceToSegment(hitPos, ann.points.first(), ann.points.last()) <= tolerance
+            || (ann.tool == Arrow && arrowHeadContains(ann.points.first(), ann.points.last(),
+                                                       ann.penWidth, transformedPos));
 
     case Rectangle: {
         if (ann.points.size() < 2)
@@ -1361,8 +1372,7 @@ bool AnnotationEngine::annotationContainsPoint(const Annotation &ann, const QPoi
                                                             ann.counterDiameter / 2.0, target);
         if (distanceToSegment(hitPos, start, target) <= tolerance)
             return true;
-        const CounterGeometry::ArrowHead head = CounterGeometry::arrowHead(start, target, ann.penWidth);
-        return QPolygonF({head.tip, head.left, head.right}).containsPoint(hitPos, Qt::OddEvenFill);
+        return arrowHeadContains(start, target, ann.penWidth, transformedPos);
     }
     case Blur:
     case Pixelate:
@@ -1464,12 +1474,16 @@ void AnnotationEngine::setScreenSnapshot(const QPixmap &snapshot)
 {
     m_screenSnapshot = snapshot;
     m_redactionCache.clear();
+    m_previewKey.clear();
+    m_previewPixmap = {};
 }
 
 void AnnotationEngine::releaseScreenSnapshot()
 {
     m_screenSnapshot = QPixmap();
     m_redactionCache.clear();
+    m_previewKey.clear();
+    m_previewPixmap = {};
     m_textDocuments.clear();
 }
 
@@ -1510,34 +1524,41 @@ QRect redactionSampleRect(AnnotationEngine::Tool tool, const QRect &rect, int pi
 }
 
 QPixmap AnnotationEngine::redactedSnapshotRegion(Tool tool, const QRect &physicalRect,
-                                                 int intensity) const
+                                                 int intensity, bool preview)
 {
     const int pixels = redactionPixels(tool, intensity, m_snapshotScale);
     const QString key = QStringLiteral("%1:%2:%3:%4:%5:%6:%7")
         .arg(m_screenSnapshot.cacheKey()).arg(int(tool)).arg(pixels)
         .arg(physicalRect.x()).arg(physicalRect.y())
         .arg(physicalRect.width()).arg(physicalRect.height());
-    const auto cached = m_redactionCache.constFind(key);
-    if (cached != m_redactionCache.constEnd())
-        return cached.value();
-
-    // Pixelate blocks follow a grid anchored to the screenshot, so they stay
-    // put while a region is drawn or resized.
-    const QRect sample = redactionSampleRect(tool, physicalRect, pixels)
-                             .intersected(m_screenSnapshot.rect());
-    const QImage processed = applyRedaction(tool, m_screenSnapshot.copy(sample).toImage(),
-                                            pixels, sample.topLeft());
-    const QPixmap result = QPixmap::fromImage(
-        processed.copy(physicalRect.translated(-sample.topLeft())));
-
-    if (m_redactionCache.size() > 64)
-        m_redactionCache.clear();
-    m_redactionCache.insert(key, result);
+    if (const auto *cached = m_redactionCache.object(key))
+        return *cached;
+    QPixmap result;
+    if (m_previewKey == key && !m_previewPixmap.isNull()) {
+        // On release, promote the exact last preview without filtering again.
+        result = m_previewPixmap;
+    } else {
+        // Pixelate blocks follow the snapshot grid even during a drag.
+        const QRect sample = redactionSampleRect(tool, physicalRect, pixels)
+                                 .intersected(m_screenSnapshot.rect());
+        const QImage processed = applyRedaction(tool, m_screenSnapshot.copy(sample).toImage(),
+                                                pixels, sample.topLeft());
+        result = QPixmap::fromImage(processed.copy(physicalRect.translated(-sample.topLeft())));
+        if (preview) {
+            m_previewKey = key;
+            m_previewPixmap = result;
+        }
+    }
+    if (!preview && !result.isNull()) {
+        const qint64 bytes = qint64(result.width()) * result.height() * result.depth() / 8;
+        if (bytes <= m_redactionCache.maxCost())
+            m_redactionCache.insert(key, new QPixmap(result), int(bytes));
+    }
     return result;
 }
 
 void AnnotationEngine::drawRedaction(QPainter *painter, Tool tool, const QRect &rect,
-                                     const QPoint &offset, int intensity)
+                                     const QPoint &offset, int intensity, bool preview)
 {
     const QRect target = rect.translated(offset);
     if (target.isEmpty())
@@ -1556,7 +1577,7 @@ void AnnotationEngine::drawRedaction(QPainter *painter, Tool tool, const QRect &
                                qRound(rect.width() * s), qRound(rect.height() * s));
         const QRect clamped = sourceRect.intersected(m_screenSnapshot.rect());
         if (!clamped.isEmpty()) {
-            const QPixmap region = redactedSnapshotRegion(tool, clamped, intensity);
+            const QPixmap region = redactedSnapshotRegion(tool, clamped, intensity, preview);
             if (!region.isNull()) {
                 // Map the clamped physical region back to its logical destination.
                 const QRectF dst(clamped.x() / s + offset.x(), clamped.y() / s + offset.y(),

@@ -37,6 +37,20 @@ private slots:
                                   "file '/videos/it'\\''s here.mp4'\n"));
     }
 
+    void concatListIsCommittedInFullOrRejected()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath(QStringLiteral("list.txt"));
+        const QStringList segments = {QStringLiteral("a.mp4"), QStringLiteral("quo'te.mp4")};
+        QVERIFY(writeFfmpegConcatList(path, segments));
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(file.readAll(), ffmpegConcatList(segments));
+        QVERIFY(!writeFfmpegConcatList(dir.path(), segments));
+        QVERIFY(!writeFfmpegConcatList(dir.filePath(QStringLiteral("empty.txt")), {}));
+    }
+
     void concatRemuxesWithFaststart()
     {
         const QStringList args = ffmpegConcatArguments(QStringLiteral("/v/list.txt"), QStringLiteral("/v/out.mp4"));
@@ -60,49 +74,33 @@ private slots:
                  QStringLiteral("/g/EShot_GIF_1_2.gif"));
     }
 
-    void onlyDayOldIntermediatesAreStale()
-    {
-        const QDateTime now(QDate(2026, 10, 12), QTime(12, 0));
-        QVERIFY(isStaleRecordingIntermediate(QStringLiteral(".eshot_segment_x_000.mp4"),
-                                             now.addDays(-2), now));
-        QVERIFY(!isStaleRecordingIntermediate(QStringLiteral(".eshot_audio_x.wav"),
-                                              now.addSecs(-3600), now));
-        QVERIFY(!isStaleRecordingIntermediate(QStringLiteral("EShot_Video_1.mp4"),
-                                              now.addDays(-30), now));
-        QVERIFY(!isStaleRecordingIntermediate(QStringLiteral(".eshot_video_x.mp4"),
-                                              QDateTime(), now));
-    }
-
-    void sweepsOnlyStaleIntermediates()
+    void cleanupOnlyRemovesEmptyOwnedDirectories()
     {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
-        const QDateTime now = QDateTime::currentDateTime();
-        auto touch = [&](const QString &name, const QDateTime &modified) {
-            QFile file(dir.filePath(name));
-            QVERIFY(file.open(QIODevice::WriteOnly));
-            file.write("x");
-            file.flush();
-            QVERIFY(file.setFileTime(modified, QFileDevice::FileModificationTime));
-            file.close();
-        };
-        touch(QStringLiteral(".eshot_segment_old_000.mp4"), now.addDays(-2));
-        touch(QStringLiteral(".eshot_gif_old.mp4"), now.addDays(-3));
-        touch(QStringLiteral(".eshot_segment_new_000.mp4"), now.addSecs(-60));
-        touch(QStringLiteral("EShot_Video_old.mp4"), now.addDays(-30));
-        QCOMPARE(sweepStaleRecordingIntermediates(dir.path(), now), 2);
-        QVERIFY(!QFileInfo::exists(dir.filePath(QStringLiteral(".eshot_gif_old.mp4"))));
-        QVERIFY(QFileInfo::exists(dir.filePath(QStringLiteral(".eshot_segment_new_000.mp4"))));
-        QVERIFY(QFileInfo::exists(dir.filePath(QStringLiteral("EShot_Video_old.mp4"))));
+        QFile notes(dir.filePath(QStringLiteral(".eshot_personal_notes.txt")));
+        QVERIFY(notes.open(QIODevice::WriteOnly));
+        notes.close();
+        RecordingWorkspace workspace;
+        const QString output = dir.filePath(QStringLiteral("out.mp4"));
+        QVERIFY(workspace.create(output));
+        const QString first = workspace.path();
+        QFile recovered(recordingSegmentPath(first, QStringLiteral("test"), 1));
+        QVERIFY(recovered.open(QIODevice::WriteOnly));
+        recovered.close();
+        QVERIFY(workspace.create(output));
+        const QString second = workspace.path();
+        QVERIFY(first != second);
+        workspace.close();
+        QVERIFY(!QFileInfo::exists(second));
+        QVERIFY(recovered.exists());
+        QVERIFY(notes.exists());
     }
 
     void gifIntermediateIsAHiddenEshotFile()
     {
         const QString path = gifIntermediateVideoPath(QStringLiteral("/gifs"), QStringLiteral("20261030_120000_001"));
         QCOMPARE(path, QStringLiteral("/gifs/.eshot_gif_20261030_120000_001.mp4"));
-        QVERIFY(isStaleRecordingIntermediate(QFileInfo(path).fileName(),
-                                             QDateTime::currentDateTime().addDays(-2),
-                                             QDateTime::currentDateTime()));
     }
 
     void concatListKeepsNonAsciiPathsAsUtf8()

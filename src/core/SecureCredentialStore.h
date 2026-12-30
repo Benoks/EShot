@@ -11,7 +11,14 @@ namespace SecureCredentialStore {
 
 using WriteFunction = std::function<bool(const QString &key, const QString &secret)>;
 
-QString read(const QString &key);
+enum class ReadStatus { Found, Missing, Error };
+
+struct ReadResult {
+    ReadStatus status;
+    QString value;
+};
+
+ReadResult read(const QString &key);
 bool write(const QString &key, const QString &secret);
 bool remove(const QString &key);
 

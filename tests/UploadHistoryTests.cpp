@@ -21,6 +21,22 @@ private:
     }
 
 private slots:
+    void failedWritesPreserveVisibleHistory()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath(QStringLiteral("history.json"));
+        UploadHistory history(path);
+        QVERIFY(history.add(entry(QStringLiteral("https://original"))));
+        QVERIFY(QFile::rename(path, path + ".bak"));
+        QVERIFY(QDir().mkdir(path)); // a directory cannot be replaced by a file
+        QVERIFY(!history.clear());
+        QVERIFY(!history.remove(0));
+        QVERIFY(!history.add(entry(QStringLiteral("https://other"))));
+        QCOMPARE(history.entries().size(), 1);
+        QCOMPARE(history.entries().first().url, QStringLiteral("https://original"));
+    }
+
     void addsNewestFirst()
     {
         QTemporaryDir dir;

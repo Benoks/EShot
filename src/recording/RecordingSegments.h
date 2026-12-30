@@ -6,7 +6,21 @@
 
 #include <functional>
 
-class QDateTime;
+// Only remove empty directories owned by this run. A failed rename may
+// leave the only recoverable copy of a recording inside.
+class RecordingWorkspace {
+public:
+    RecordingWorkspace() = default;
+    RecordingWorkspace(const RecordingWorkspace &) = delete;
+    RecordingWorkspace &operator=(const RecordingWorkspace &) = delete;
+    ~RecordingWorkspace() { close(); }
+    bool create(const QString &outputPath);
+    void close();
+    QString path() const { return m_path; }
+
+private:
+    QString m_path;
+};
 
 // Pausing closes the encoder, so every active span of a recording is its own
 // file. They are joined when the recording stops, which keeps the paused
@@ -21,6 +35,8 @@ QString recordingPartPath(const QString &outputPath, int partNumber);
 
 // ffconcat list for FFmpeg's concat demuxer.
 QByteArray ffmpegConcatList(const QStringList &segmentPaths);
+// A truncated but parseable list would silently drop later segments.
+bool writeFfmpegConcatList(const QString &listPath, const QStringList &segmentPaths);
 // Joins identically encoded segments without re-encoding.
 QStringList ffmpegConcatArguments(const QString &listPath, const QString &outputPath);
 // Joins the segments matched by `segmentPattern` with GStreamer only, for
@@ -32,13 +48,6 @@ QStringList gstConcatArguments(const QString &segmentPattern, const QString &out
 // have one-second resolution and FFmpeg overwrites existing files (-y).
 QString uniqueRecordingOutputPath(const QString &path,
                                   const std::function<bool(const QString &)> &exists);
-// Hidden `.eshot_*` intermediate older than a day: left behind by a crash and
-// safe to sweep when a new recording starts in the same folder.
-bool isStaleRecordingIntermediate(const QString &fileName, const QDateTime &lastModified,
-                                  const QDateTime &now);
-// Removes the stale `.eshot_*` intermediates (see above) from `directory`;
-// returns how many were removed.
-int sweepStaleRecordingIntermediates(const QString &directory, const QDateTime &now);
 // Hidden intermediate video a portal or Windows GIF recording is captured
 // to before the GIF conversion.
 QString gifIntermediateVideoPath(const QString &directory, const QString &stamp);

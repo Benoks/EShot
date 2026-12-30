@@ -1,6 +1,9 @@
+#include "AnnotationTextEdit.h"
+#include "TextStyleSettings.h"
+#include "ScreenshotFile.h"
+#include "ui/MicrophoneSelector.h"
 #include "CaptureOverlay.h"
 #include "../core/ProtectedFolderHint.h"
-#include "CaptureInteractionPolicy.h"
 #include "CaptureScreenViews.h"
 #include "WindowSnapPolicy.h"
 #include "WindowsWindowProvider.h"
@@ -11,6 +14,7 @@
 #include "WindowsScreenGrab.h"
 #include "PinnedWindow.h"
 #include "annotation/AnnotationEngine.h"
+#include "annotation/TextAnnotationPaint.h"
 #include "annotation/AnnotationRotationGeometry.h"
 #include "ui/AnnotationToolbar.h"
 #include "ui/OverlayPanelStyle.h"
@@ -46,6 +50,8 @@
 #include <QCursor>
 #include <QWindow>
 #include <QClipboard>
+#include <QWheelEvent>
+#include <QToolTip>
 #include <QMouseEvent>
 #include <QKeyEvent>
 #include <QDateTime>
@@ -82,7 +88,7 @@
 #include <QMessageBox>
 #include <QFileInfo>
 #include <QFile>
-#include <QTemporaryFile>
+#include "core/TemporaryImage.h"
 #include <QProcess>
 #include <QDesktopServices>
 #include <QUrl>
@@ -476,7 +482,7 @@ CaptureOverlay::CaptureOverlay(QWidget *parent)
     setMouseTracking(true);
     setCursor(Qt::CrossCursor);
     // The DirectShow device list is only fetched when the recording drawer
-    // shows the microphone list (ensureAudioDevicesLoaded()) or a recording
+    // shows the microphone list or a recording
     // needs a dshow input, not for every pre-built overlay.
 
 #ifdef Q_OS_LINUX
@@ -499,21 +505,7 @@ CaptureOverlay::CaptureOverlay(QWidget *parent)
 #endif
 
     // Text editor (multi-line support)
-    m_textEdit = new QTextEdit(this);
-    m_textEdit->setAcceptRichText(false);
-    m_textEdit->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    m_textEdit->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    m_textEdit->setStyleSheet(R"(
-        QTextEdit {
-            background-color: rgba(0, 0, 0, 180);
-            color: white;
-            border: 2px solid #d8d4ce;
-            border-radius: 4px;
-            padding: 4px 8px;
-            font-size: 14px;
-            font-family: 'Segoe UI', Arial;
-        }
-    )");
+    m_textEdit = new AnnotationTextEdit(this);
     m_textEdit->hide();
     m_textEdit->installEventFilter(this);
     if (m_textFocusProxy) {
@@ -526,16 +518,7 @@ CaptureOverlay::CaptureOverlay(QWidget *parent)
             m_textEdit->setTextCursor(cursor);
         });
     }
-    connect(m_textEdit, &QTextEdit::textChanged, this, [this]() {
-        // Auto height adjust
-        if (m_textEdit && m_textEdit->isVisible()) {
-            QTextDocument *doc = m_textEdit->document();
-            QSizeF size = doc->size();
-            int h = qMax(30, static_cast<int>(size.height()) + 10);
-            m_textEdit->setFixedHeight(h);
-            updateTextEditPanelPosition();
-        }
-    });
+    connect(m_textEdit, &QTextEdit::textChanged, this, &CaptureOverlay::updateTextEditorGeometry);
 
     m_textEditPanel = new QWidget(this);
     m_textEditPanel->setObjectName(QStringLiteral("textEditPanel"));
@@ -688,12 +671,6 @@ CaptureOverlay::CaptureOverlay(QWidget *parent)
     connect(m_textInlineSizeSpin, qOverload<int>(&QSpinBox::valueChanged), this, [this](int size) {
         if (m_annotationEngine) m_annotationEngine->setTextFontSize(size);
         updateTextEditorStyle();
-        if (m_textEdit && m_textEdit->isVisible()) {
-            QTextDocument *doc = m_textEdit->document();
-            int h = qMax(30, static_cast<int>(doc->size().height()) + 10);
-            m_textEdit->setFixedHeight(h);
-            updateTextEditPanelPosition();
-        }
     });
 
     m_annotationEngine = new AnnotationEngine(this);
@@ -715,7 +692,9 @@ CaptureOverlay::CaptureOverlay(QWidget *parent)
     connect(m_toolbar, &AnnotationToolbar::colorChanged, [this](const QColor &c) {
         if (!m_annotationEngine) return;
         m_annotationEngine->setColor(c);
-        if (m_textEdit && m_textEdit->isVisible()) {
+        // The detached XWayland colour dialog hides the parent canvas until
+        // after this signal. A label is still being edited during that time.
+        if (m_textEdit && !m_textEdit->isHidden()) {
             updateTextEditorStyle();
         } else if (m_annotationEngine->setAnnotationColor(m_annotationEngine->selectedIndex(), c)) {
             // Picking a colour with an annotation selected recolours it.
@@ -725,19 +704,6 @@ CaptureOverlay::CaptureOverlay(QWidget *parent)
     });
     connect(m_toolbar, &AnnotationToolbar::modalDialogClosed,
             this, &CaptureOverlay::restoreAfterModalDialog);
-    connect(m_toolbar, &AnnotationToolbar::penWidthChanged, [this](int w) {
-        if (m_annotationEngine) {
-            m_annotationEngine->setPenWidth(w);
-            if (m_annotationEngine->setAnnotationPenWidth(m_annotationEngine->selectedIndex(), w)) {
-                update();
-                updateUndoRedoState();
-            }
-        }
-        if (m_quickPenWidthSlider) {
-            QSignalBlocker blocker(m_quickPenWidthSlider);
-            m_quickPenWidthSlider->setValue(w);
-        }
-    });
     connect(m_toolbar, &AnnotationToolbar::textFontFamilyChanged, [this](const QString &family) {
         if (m_annotationEngine) m_annotationEngine->setTextFontFamily(family);
         if (m_textEdit && m_textEdit->isVisible()) {
@@ -746,7 +712,6 @@ CaptureOverlay::CaptureOverlay(QWidget *parent)
                 m_textInlineFontCombo->setCurrentFont(QFont(family));
             }
             updateTextEditorStyle();
-            updateTextEditPanelPosition();
         }
     });
     connect(m_toolbar, &AnnotationToolbar::textFontSizeChanged, [this](int size) {
@@ -757,7 +722,6 @@ CaptureOverlay::CaptureOverlay(QWidget *parent)
                 m_textInlineSizeSpin->setValue(size);
             }
             updateTextEditorStyle();
-            updateTextEditPanelPosition();
         }
     });
     connect(m_toolbar, &AnnotationToolbar::eyedropperRequested, this, &CaptureOverlay::onEyedropperRequested);
@@ -869,12 +833,7 @@ CaptureOverlay::~CaptureOverlay()
     m_screenViews = nullptr;
     delete m_textFocusProxy;
     m_textFocusProxy = nullptr;
-    if (m_googleLensUploader) {
-        m_googleLensUploader->disconnect(this);
-        m_googleLensUploader->cancel();
-    }
-    if (!m_visualSearchImagePath.isEmpty())
-        QFile::remove(m_visualSearchImagePath);
+    cancelVisualSearch();
 }
 
 void CaptureOverlay::setupToolSettingsDrawer()
@@ -975,31 +934,37 @@ void CaptureOverlay::setupToolSettingsDrawer()
         s.setValue("autoLockSelection", enabled);
     });
 
-    // With an object selected the sliders also change it; one drag is one undo step.
+    // An edit to a selected object leaves the defaults for new objects intact.
+    connect(m_toolbar, &AnnotationToolbar::penWidthChanged, m_quickPenWidthSlider, &QSlider::setValue);
     connect(m_quickPenWidthSlider, &QSlider::valueChanged, this, [this](int value) {
         if (m_quickPenWidthValueLabel)
             m_quickPenWidthValueLabel->setText(QString::number(value));
-        if (m_annotationEngine) {
-            m_annotationEngine->setPenWidth(value);
+        if (m_annotationEngine->selectedPenWidth()) {
             if (m_annotationEngine->setAnnotationPenWidth(m_annotationEngine->selectedIndex(), value)) {
                 update();
                 updateUndoRedoState();
-            } else if (m_quickPenWidthSlider->isSliderDown()) {
-                showSelectToEditHint(m_quickPenWidthSlider, false);
             }
+            return;
         }
+        m_annotationEngine->setPenWidth(value);
+        if (m_quickPenWidthSlider->isSliderDown())
+            showSelectToEditHint(m_quickPenWidthSlider, false);
         if (m_settingsWriter)
             m_settingsWriter->schedule(QStringLiteral("annotationPenWidth"), value);
     });
     connect(m_quickShapeFillCheck, &QCheckBox::toggled, this, [this](bool fill) {
         if (!m_annotationEngine)
             return;
-        m_annotationEngine->setShapeFill(fill);
-        if (m_annotationEngine->setAnnotationFilled(m_annotationEngine->selectedIndex(), fill)) {
-            m_annotationEngine->finishPropertyEdit();
-            update();
-            updateUndoRedoState();
+        const auto selected = m_annotationEngine->toolOf(m_annotationEngine->selectedIndex());
+        if (selected == AnnotationEngine::Rectangle || selected == AnnotationEngine::Circle) {
+            if (m_annotationEngine->setAnnotationFilled(m_annotationEngine->selectedIndex(), fill)) {
+                m_annotationEngine->finishPropertyEdit();
+                update();
+                updateUndoRedoState();
+            }
+            return;
         }
+        m_annotationEngine->setShapeFill(fill);
         QSettings s("EShot", "EShot");
         s.setValue("shapeFill", fill);
     });
@@ -1018,15 +983,16 @@ void CaptureOverlay::setupToolSettingsDrawer()
     connect(m_quickBlurSlider, &QSlider::valueChanged, this, [this](int value) {
         if (m_quickBlurValueLabel)
             m_quickBlurValueLabel->setText(QString::number(value));
-        if (m_annotationEngine) {
-            m_annotationEngine->setBlurIntensity(value);
+        if (m_annotationEngine->selectedBlurIntensity()) {
             if (m_annotationEngine->setAnnotationBlurIntensity(m_annotationEngine->selectedIndex(), value)) {
                 update();
                 updateUndoRedoState();
-            } else if (m_quickBlurSlider->isSliderDown()) {
-                showSelectToEditHint(m_quickBlurSlider, true);
             }
+            return;
         }
+        m_annotationEngine->setBlurIntensity(value);
+        if (m_quickBlurSlider->isSliderDown())
+            showSelectToEditHint(m_quickBlurSlider, true);
         if (m_settingsWriter)
             m_settingsWriter->schedule(QStringLiteral("blurIntensity"), value);
     });
@@ -1306,8 +1272,7 @@ void CaptureOverlay::setupRecordingDrawer()
     connect(m_recordingQualityCombo, qOverload<int>(&QComboBox::activated), this, [this](int index) {
         const auto preset = static_cast<RecordingQualityPreset>(
             m_recordingQualityCombo->itemData(index).toInt());
-        // A named preset writes its values; "Custom" keeps the current ones
-        // and shows them for editing. Either way the choice is remembered.
+        // Named presets and the last custom values are independent for GIF and video.
         QSettings settings("EShot", "EShot");
         if (m_recordingDrawerMode == RecordingDrawerMode::Gif)
             applyGifQualityPreset(settings, preset);
@@ -1341,12 +1306,14 @@ void CaptureOverlay::setupRecordingDrawer()
     connect(m_recordingDesktopAudioCheck, &QAbstractButton::toggled, this, [](bool enabled) {
         QSettings("EShot", "EShot").setValue("videoDesktopAudioEnabled", enabled);
     });
-    connect(m_recordingMicrophoneCheck, &QAbstractButton::toggled, this, [](bool enabled) {
+    connect(m_recordingMicrophoneCheck, &QAbstractButton::toggled, this, [this](bool enabled) {
         QSettings("EShot", "EShot").setValue("videoMicrophoneEnabled", enabled);
+        updateMicrophoneToolTip();
     });
     connect(m_recordingMicrophoneDeviceCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
         QSettings("EShot", "EShot").setValue(
             "videoMicrophoneDevice", m_recordingMicrophoneDeviceCombo->currentData().toString());
+        updateMicrophoneToolTip();
     });
     // The device list stays usable while the microphone is off (its toggle is
     // on the bar, out of sight); picking a device turns the microphone on.
@@ -1409,8 +1376,6 @@ void CaptureOverlay::setRecordingDrawerMode(RecordingDrawerMode mode)
     QSettings("EShot", "EShot").setValue(QStringLiteral("recordingDrawerMode"),
                                          recordingDrawerModeKey(mode));
     const QStringList fields = recordingDrawerFields(mode);
-    if (mode == RecordingDrawerMode::Video)
-        ensureAudioDevicesLoaded();
     m_recordingVideoOptions->setVisible(fields.contains(QStringLiteral("systemAudio")));
     m_recordingMicrophoneRow->setVisible(fields.contains(QStringLiteral("systemAudio")));
     {
@@ -1490,9 +1455,10 @@ void CaptureOverlay::loadRecordingDrawerValues()
     if (!gif) {
         m_recordingDesktopAudioCheck->setChecked(loadRecordingAudioEnabled(settings, RecordingAudioSource::Desktop));
         m_recordingMicrophoneCheck->setChecked(loadRecordingAudioEnabled(settings, RecordingAudioSource::Microphone));
-        const int microphoneDeviceIndex = m_recordingMicrophoneDeviceCombo->findData(
-            settings.value("videoMicrophoneDevice", "default").toString());
-        m_recordingMicrophoneDeviceCombo->setCurrentIndex(microphoneDeviceIndex < 0 ? 0 : microphoneDeviceIndex);
+        MicrophoneSelector::refresh(m_recordingMicrophoneDeviceCombo,
+                                    settings.value("videoMicrophoneDevice", "default").toString(),
+                                    [this]() { updateMicrophoneToolTip(); });
+        updateMicrophoneToolTip();
     }
 
     const HotkeyManager &hotkeys = HotkeyManager::instance();
@@ -1504,8 +1470,7 @@ void CaptureOverlay::loadRecordingDrawerValues()
         keyText(hotkeys.recordingPauseShortcutText())));
 }
 
-// Fills the custom fields from the raw keys (also after a preset changed
-// them, so "Custom" starts from the values that were just in use).
+// Read the active values after a preset change or restoration of a custom pair.
 void CaptureOverlay::loadRecordingCustomQualityValues()
 {
     if (!m_recordingCustomQuality)
@@ -1553,9 +1518,11 @@ void CaptureOverlay::saveRecordingCustomQualityValues()
     if (m_recordingDrawerMode == RecordingDrawerMode::Gif) {
         const int fps = m_recordingGifFpsSlider->value();
         m_recordingGifFpsValue->setText(QStringLiteral("%1 FPS").arg(fps));
+        const int side = m_recordingGifMaxSideCombo->currentData().toInt();
         settings.setValue("recordingFps", fps);
-        settings.setValue("recordingMaxSide", m_recordingGifMaxSideCombo->currentData().toInt());
-        applyGifQualityPreset(settings, RecordingQualityPreset::Custom);
+        settings.setValue("recordingMaxSide", side);
+        settings.setValue("gifQualityPreset", recordingQualityPresetKey(RecordingQualityPreset::Custom));
+        rememberCustomGif(settings, {side, fps});
     } else if (m_recordingDrawerMode == RecordingDrawerMode::Video) {
         const int fps = m_recordingVideoFpsSlider->value();
         const int crf = videoCrfFromQualitySlider(m_recordingVideoQualitySlider->value());
@@ -1563,8 +1530,20 @@ void CaptureOverlay::saveRecordingCustomQualityValues()
         m_recordingVideoQualityValue->setText(QStringLiteral("CRF %1").arg(crf));
         settings.setValue("videoRecordingFps", fps);
         settings.setValue("videoRecordingCrf", crf);
-        applyVideoQualityPreset(settings, RecordingQualityPreset::Custom);
+        settings.setValue("videoQualityPreset", recordingQualityPresetKey(RecordingQualityPreset::Custom));
+        rememberCustomVideo(settings, {crf, fps});
     }
+}
+
+void CaptureOverlay::updateMicrophoneToolTip()
+{
+    const int volume = qBound(0, QSettings("EShot", "EShot").value("videoMicrophoneVolume", 80).toInt(), 100);
+    const QString level = m_recordingMicrophoneCheck->isChecked() && volume > 0
+        ? QString::number(volume) + QLatin1Char('%')
+        : TranslationManager::tr("micMuted");
+    m_recordingMicrophoneCheck->setToolTip(QStringLiteral("<b>%1</b> · %2<br>%3")
+        .arg(TranslationManager::audioMicrophone().toHtmlEscaped(), level,
+             m_recordingMicrophoneDeviceCombo->currentText().toHtmlEscaped()));
 }
 
 void CaptureOverlay::updateRecordingCustomQualityVisibility()
@@ -1664,70 +1643,10 @@ void CaptureOverlay::startRecordingFromDrawer()
     m_isSelecting = false;
     hideToolbar();
     releaseCaptureBuffers();
-    // The recorder reads FPS, volume and devices straight from QSettings;
-    // write out values the drawer changed within the debounce window.
-    if (m_settingsWriter)
-        m_settingsWriter->flush();
     if (mode == RecordingDrawerMode::Gif)
         emit gifCaptureRequested(captureRect, displayRect);
     else
         emit videoCaptureRequested(captureRect, displayRect);
-}
-
-void CaptureOverlay::ensureAudioDevicesLoaded()
-{
-    if (!m_audioDevicesLoaded) {
-        m_audioDevicesLoaded = true;
-#ifdef Q_OS_WIN
-        // DirectShow enumeration runs FFmpeg, so it never blocks the GUI
-        // thread: the combos fill from the cache now (when there is one) and
-        // again once the refreshed list arrives.
-        requestDshowAudioDevices(ComponentPaths::ffmpegPath(), this,
-                                 [this](const QList<DshowAudioDevice> &devices) {
-            m_cachedMicrophoneAudioDevices = dshowMicrophoneDevices(devices);
-            populateAudioDeviceCombos();
-        });
-#else
-        m_cachedMicrophoneAudioDevices = microphoneAudioDevices();
-#endif
-    }
-    populateAudioDeviceCombos();
-}
-
-void CaptureOverlay::populateAudioDeviceCombos()
-{
-    QComboBox *combo = m_recordingMicrophoneDeviceCombo;
-    if (!combo)
-        return;
-    QSettings settings("EShot", "EShot");
-    const QString savedMicrophone = settings.value("videoMicrophoneDevice", "default").toString();
-    QSignalBlocker blocker(combo);
-    // "default" follows the system default microphone; the recorder
-    // resolves it when recording starts.
-    if (combo->count() == 0)
-        combo->addItem(TranslationManager::tr("defaultAudioDevice"), QStringLiteral("default"));
-    else
-        combo->setItemData(0, QStringLiteral("default"));
-    for (const auto &device : m_cachedMicrophoneAudioDevices) {
-        const int existing = combo->findData(device.second);
-        if (existing < 0)
-            combo->addItem(device.first, device.second);
-        else if (existing > 0)
-            combo->setItemText(existing, device.first);  // was listed as not connected
-    }
-    // A saved microphone that is gone stays visible as "not connected"
-    // instead of the combo silently showing "Default".
-    if (recordingMicrophoneDeviceMissing(savedMicrophone, m_cachedMicrophoneAudioDevices)
-        && combo->findData(savedMicrophone) < 0) {
-        combo->addItem(TranslationManager::tr("recMicDeviceNotConnected").arg(savedMicrophone),
-                       savedMicrophone);
-    }
-    // The saved device may only have arrived with this list.
-    if (combo->currentIndex() <= 0) {
-        const int saved = combo->findData(savedMicrophone);
-        if (saved > 0)
-            combo->setCurrentIndex(saved);
-    }
 }
 
 void CaptureOverlay::updateToolSettingsDrawerPosition()
@@ -1782,6 +1701,15 @@ void CaptureOverlay::updateCounterQuickSettings()
 {
     if (!m_quickCounterOptions || !m_annotationEngine)
         return;
+    const auto syncSlider = [](QSlider *slider, QLabel *label, int selected, int fallback) {
+        const QSignalBlocker blocker(slider);
+        slider->setValue(selected ? selected : fallback);
+        label->setText(QString::number(slider->value()));
+    };
+    syncSlider(m_quickPenWidthSlider, m_quickPenWidthValueLabel,
+               m_annotationEngine->selectedPenWidth(), m_annotationEngine->penWidth());
+    syncSlider(m_quickBlurSlider, m_quickBlurValueLabel,
+               m_annotationEngine->selectedBlurIntensity(), m_annotationEngine->blurIntensity());
     if (m_quickCounterStartSpin) {
         QSignalBlocker blocker(m_quickCounterStartSpin);
         m_quickCounterStartSpin->setValue(m_annotationEngine->counterStartValue());
@@ -1859,20 +1787,6 @@ void CaptureOverlay::setToolSettingsDrawerVisible(bool visible)
         m_toolSettingsButtonAnimation->stop();
 
     if (visible) {
-        if (m_quickPenWidthSlider && m_annotationEngine) {
-            QSignalBlocker blocker(m_quickPenWidthSlider);
-            const int value = m_annotationEngine->penWidth();
-            m_quickPenWidthSlider->setValue(value);
-            if (m_quickPenWidthValueLabel)
-                m_quickPenWidthValueLabel->setText(QString::number(value));
-        }
-        if (m_quickBlurSlider && m_annotationEngine) {
-            QSignalBlocker blocker(m_quickBlurSlider);
-            const int value = m_annotationEngine->blurIntensity();
-            m_quickBlurSlider->setValue(value);
-            if (m_quickBlurValueLabel)
-                m_quickBlurValueLabel->setText(QString::number(value));
-        }
         const QRect startRect = m_toolSettingsDrawer->isVisible()
             ? m_toolSettingsDrawer->geometry()
             : QRect(drawerHiddenX, drawerY, drawerW, drawerH);
@@ -1972,6 +1886,7 @@ void CaptureOverlay::refreshUI()
         m_toolSettingsDrawer = nullptr;
     }
     setupToolSettingsDrawer();
+    updateCounterQuickSettings();
     updateToolSettingsDrawerPosition();
     if (drawerWasVisible)
         setToolSettingsDrawerVisible(true);
@@ -1983,7 +1898,6 @@ void CaptureOverlay::refreshUI()
         m_recordingMorePanel->deleteLater();
         m_recordingMorePanel = nullptr;
         setupRecordingDrawer();
-        populateAudioDeviceCombos();
     }
 
     // Refresh action panel button tooltips
@@ -2058,9 +1972,9 @@ void CaptureOverlay::prewarm()
 #endif
 }
 
-void CaptureOverlay::startCapture()
+void CaptureOverlay::startCapture(const QString &savePath)
 {
-    startCaptureInternal(CaptureSelectionMode::FreeRegion, false);
+    startCaptureInternal(CaptureSelectionMode::FreeRegion, false, {}, savePath);
 }
 
 void CaptureOverlay::startLastRegionCapture()
@@ -2081,7 +1995,7 @@ void CaptureOverlay::startWindowCapture()
 
 bool CaptureOverlay::isCaptureActive() const
 {
-    return m_captureInFlight || isVisible()
+    return m_captureInFlight || isVisible() || (m_screenViews && m_screenViews->isActive())
         || (m_captureDelayTimer && m_captureDelayTimer->isActive());
 }
 
@@ -2091,6 +2005,7 @@ void CaptureOverlay::cancelActiveCapture()
         return;
     if (m_captureDelayTimer && m_captureDelayTimer->isActive()) {
         m_captureDelayTimer->stop();
+        m_captureSavePath.clear();
         emit captureCancelled();
         return;
     }
@@ -2109,6 +2024,7 @@ void CaptureOverlay::captureScreenNow()
 #else
     m_capturedWindowTitle = LinuxActiveWindowTitle::current();
 #endif
+    cancelVisualSearch();
     m_captureInFlight = true;
     QPixmap screen = grabScreenUnderCursor();
     m_captureInFlight = false;
@@ -2130,7 +2046,7 @@ void CaptureOverlay::captureScreenNow()
 #endif
     }
     QString error;
-    if (!saveScreenshotFile(screen, false, &error)) {
+    if (!saveScreenshotFile(screen, {}, &error)) {
         // Keep the image: it is on the clipboard even if the folder is not writable.
         QGuiApplication::clipboard()->setPixmap(screen);
         const QString hint = ProtectedFolderHint::hintForPath(m_lastFailedSavePath);
@@ -2208,7 +2124,7 @@ QPixmap CaptureOverlay::grabScreenUnderCursor()
 }
 
 void CaptureOverlay::startCaptureInternal(CaptureSelectionMode selectionMode, bool recordingMode,
-                                          const QRect &preselectGlobal)
+                                          const QRect &preselectGlobal, const QString &savePath)
 {
     if (m_captureInFlight) {
         qInfo() << "[CaptureOverlay] capture request ignored: a screenshot is already being taken";
@@ -2226,6 +2142,7 @@ void CaptureOverlay::startCaptureInternal(CaptureSelectionMode selectionMode, bo
     }
 #endif
     releaseCaptureBuffers();
+    m_captureSavePath = savePath;
     ++m_captureGeneration;
     m_showHighlighterStraightHint = false;
     m_captureLatencyTimer.start();
@@ -2237,9 +2154,7 @@ void CaptureOverlay::startCaptureInternal(CaptureSelectionMode selectionMode, bo
     m_selectionComplete = false;
     m_ignoreNextMouseRelease = false;
     resetGestureState();
-    // A visual search still running for an earlier capture must not reopen
-    // this overlay when it finishes.
-    m_visualSearchOperations.begin();
+    cancelVisualSearch();
     m_selectionLocked = false;
     m_selectionStart = QPoint();
     m_selectionEnd = QPoint();
@@ -2257,16 +2172,18 @@ void CaptureOverlay::startCaptureInternal(CaptureSelectionMode selectionMode, bo
     m_crosshairPosition = capturePositionFromGlobal(QCursor::pos());
     m_hasCrosshairPosition = true;
 
-    if (m_textEdit) m_textEdit->hide();
-    if (m_textEditPanel) m_textEditPanel->hide();
-    if (m_textFocusProxy) m_textFocusProxy->hide();
+    // Discard an unfinished edit before restoring the initial tool.
+    cancelTextEdit();
     m_textJustCommitted = false;
-    // Restores the text style if the last capture ended mid-edit.
-    finishExistingTextEdit();
     if (m_shortcutSheet)
         m_shortcutSheet->hide();
     m_showSelectionHint = false;
-    if (m_annotationEngine) m_annotationEngine->clear();
+    if (m_annotationEngine) {
+        m_annotationEngine->clear();
+        // Leave Text before restoring the remembered tool. This preserves
+        // the pen colour and reloads any text style imported between captures.
+        setAnnotationTool(AnnotationEngine::None);
+    }
     hideToolbar();
 
     // Save foreground window before overlay (for %T filename variable)
@@ -2281,6 +2198,7 @@ void CaptureOverlay::startCaptureInternal(CaptureSelectionMode selectionMode, bo
     QSettings s("EShot", "EShot");
     // Overlay shortcuts are re-resolved from settings once per capture
     m_overlayShortcutCache.clear();
+    m_widthWheelDelta = 0;
     const int initialTool = initialAnnotationTool(
         s.value("rememberLastAnnotationTool", false).toBool(),
         s.value("lastAnnotationTool", AnnotationEngine::None).toInt(),
@@ -2291,7 +2209,7 @@ void CaptureOverlay::startCaptureInternal(CaptureSelectionMode selectionMode, bo
         m_toolbar->selectTool(initialTool);
     }
     if (m_annotationEngine) {
-        m_annotationEngine->setCurrentTool(static_cast<AnnotationEngine::Tool>(initialTool));
+        setAnnotationTool(static_cast<AnnotationEngine::Tool>(initialTool));
         m_annotationEngine->setSelectedIndex(-1);
     }
 
@@ -2309,7 +2227,6 @@ void CaptureOverlay::startCaptureInternal(CaptureSelectionMode selectionMode, bo
     // Load blur strength setting
     int blurIntensity = s.value("blurIntensity", 16).toInt();
     if (m_annotationEngine) m_annotationEngine->setBlurIntensity(blurIntensity);
-    if (m_quickBlurSlider) m_quickBlurSlider->setValue(blurIntensity);
     if (m_annotationEngine) {
         // Counter numbering and sizes carry over between captures, since a
         // tutorial usually spans several screenshots.
@@ -2319,7 +2236,7 @@ void CaptureOverlay::startCaptureInternal(CaptureSelectionMode selectionMode, bo
         m_annotationEngine->setCounterDragDistance(QApplication::startDragDistance());
         m_annotationEngine->setShapeFill(s.value("shapeFill", false).toBool());
     }
-    if (m_quickPenWidthSlider && m_annotationEngine) m_quickPenWidthSlider->setValue(m_annotationEngine->penWidth());
+    updateCounterQuickSettings();
     setToolSettingsDrawerVisible(false);
 
     int delayMs = s.value("captureDelay", 0).toInt();
@@ -2863,51 +2780,28 @@ void CaptureOverlay::paintEvent(QPaintEvent *event)
     painter.setRenderHint(QPainter::SmoothPixmapTransform, !snapshotOneToOne);
 
     if (m_screenImages.isEmpty() && !m_screenSnapshot.isNull())
-        painter.drawPixmap(0, 0, width(), height(), m_screenSnapshot);
+        painter.drawPixmap(rect(), m_screenSnapshot, m_screenSnapshot.rect());
     else {
         painter.fillRect(rect(), Qt::black);
         paintCaptureImages(&painter, m_screenImages, m_virtualDesktopRect.topLeft());
     }
     const bool windowPreview = !m_isSelecting && !m_selectionComplete
         && !m_hoveredWindowRect.isEmpty();
-    QRect selRect = windowPreview
-        ? (m_animatedWindowRect.isValid() ? m_animatedWindowRect : m_hoveredWindowRect)
-        : normalizedSelectionRect();
-    const bool clearSelection = !selRect.isEmpty() && selRect != rect();
+    QRect selRect;
+    if (windowPreview)
+        selRect = m_animatedWindowRect.isValid() ? m_animatedWindowRect : m_hoveredWindowRect;
+    else if (m_isSelecting || m_selectionComplete)
+        selRect = normalizedSelectionRect();
 
-    // Draw once beneath the dim layer so annotations outside the selection
-    // remain visible with the same darkening as the desktop background. The
-    // selection is repainted clean below, so it is left out of this pass.
-    if (m_annotationEngine && m_selectionComplete) {
-        const QRegion dimmed = clearSelection ? event->region() - selRect : event->region();
-        if (!dimmed.isEmpty()) {
-            painter.save();
-            painter.setClipRegion(dimmed);
-            m_annotationEngine->render(&painter, QPoint());
-            painter.restore();
-        }
-    }
-    painter.fillRect(rect(), QColor(0, 0, 0, m_overlayOpacity));
+    // Paint the snapshot and annotations once. A full-canvas selection has
+    // no outside area to dim, but still needs its frame and edit handles.
+    if (m_annotationEngine && m_selectionComplete)
+        m_annotationEngine->render(&painter, QPoint());
+    paintCaptureDimming(&painter, event->region(), selRect, m_overlayOpacity);
 
-    if (clearSelection) {
-        // Clean area. When the selection covers the whole overlay the base
-        // blit above already painted it; skip the redundant second blit.
-        painter.save();
-        painter.setClipRect(selRect);
-        painter.setCompositionMode(QPainter::CompositionMode_Source);
-        // Keep the preview aligned to the full canvas. Cropping and rescaling
-        // the selection itself causes subpixel shimmer at fractional DPI.
-        painter.setRenderHint(QPainter::SmoothPixmapTransform, !snapshotOneToOne);
-        if (m_screenImages.isEmpty())
-            painter.drawPixmap(rect(), m_screenSnapshot, m_screenSnapshot.rect());
-        else
-            paintCaptureImages(&painter, m_screenImages, m_virtualDesktopRect.topLeft());
-        painter.restore();
-
-        // Annotation
+    if (!selRect.isEmpty()) {
         if (m_annotationEngine && m_selectionComplete) {
             painter.setClipRect(selRect);
-            m_annotationEngine->render(&painter, QPoint());
             if (m_annotationEngine->selectedIndex() >= 0) {
                 const int selectedIndex = m_annotationEngine->selectedIndex();
                 QRect annotationRect = m_annotationEngine->boundingRectOf(selectedIndex)
@@ -3094,7 +2988,7 @@ void CaptureOverlay::paintEvent(QPaintEvent *event)
 
     // Eyedropper: color preview circle
     if (m_eyedropperActive) {
-        QPoint cur = capturePositionFromGlobal(QCursor::pos());
+        const QPoint cur = m_crosshairPosition;
         if (rect().contains(cur)) {
             QColor pixelColor;
             const QPoint curDev = logicalToSnapshot(cur);
@@ -3106,7 +3000,7 @@ void CaptureOverlay::paintEvent(QPaintEvent *event)
                 painter.setBrush(pixelColor);
                 painter.drawEllipse(cur, 12, 12);
                 // Color code label
-                QString colorName = pixelColor.name().toUpper();
+                const QString colorName = pixelColor.name().toUpper() + QStringLiteral("  Ctrl+C");
                 QFont f = painter.font(); f.setPointSize(9); f.setBold(true);
                 painter.setFont(f);
                 QFontMetrics fm(f);
@@ -3169,13 +3063,12 @@ void CaptureOverlay::mousePressEvent(QMouseEvent *event)
         if (m_eyedropperActive) {
             const QPoint pickDev = logicalToSnapshot(event->pos());
             if (m_eyedropperImage.rect().contains(pickDev)) {
-                QColor c = QColor(m_eyedropperImage.pixel(pickDev));
-                if (c.isValid()) {
-                    if (m_annotationEngine) m_annotationEngine->setColor(c);
-                    // Update color button in toolbar
-                    if (m_toolbar) m_toolbar->setColor(c);
-                }
+                const QColor c(m_eyedropperImage.pixel(pickDev));
+                if (c.isValid())
+                    m_toolbar->chooseColor(c);
             }
+            // The matching release belongs to the picker, not the text tool.
+            m_ignoreNextMouseRelease = true;
             m_eyedropperActive = false;
             m_eyedropperImage = QImage();
             setCursor(Qt::CrossCursor);
@@ -3242,8 +3135,9 @@ void CaptureOverlay::mousePressEvent(QMouseEvent *event)
             if (m_annotationEngine && shouldReleaseToolForResize(selectionHandleHit,
                     m_annotationEngine->currentTool(), AnnotationEngine::None)) {
                 // Temporary release for the resize; not a remembered choice.
-                m_annotationEngine->setCurrentTool(AnnotationEngine::None);
+                setAnnotationTool(AnnotationEngine::None);
                 m_annotationEngine->setSelectedIndex(-1);
+                updateCounterQuickSettings();
                 if (m_toolbar)
                     m_toolbar->selectTool(AnnotationEngine::None);
             }
@@ -3259,7 +3153,10 @@ void CaptureOverlay::mousePressEvent(QMouseEvent *event)
                 } else {
                     if (handleAnnotationPress(rel, event->modifiers()))
                         return;
-                    m_annotationEngine->setSelectedIndex(-1);
+                    if (m_annotationEngine->selectedIndex() >= 0) {
+                        m_annotationEngine->setSelectedIndex(-1);
+                        updateCounterQuickSettings();
+                    }
                     applyDrawModifiers(event->modifiers());
                     m_annotationEngine->beginDraw(rel);
                     update();
@@ -3295,6 +3192,7 @@ void CaptureOverlay::mousePressEvent(QMouseEvent *event)
             } else {
                 m_selectionComplete = false;
                 m_isSelecting = true;
+                m_selectionDrag = {};
                 m_resizeMode = ResNewSelection;
                 m_selectionStart = event->pos();
                 m_selectionEnd = event->pos();
@@ -3325,6 +3223,11 @@ void CaptureOverlay::mousePressEvent(QMouseEvent *event)
                                   QSize(840, m_captureMode == ModeRecording ? 76 : 132))
                 : QRect();
             m_isSelecting = true;
+            m_selectionDrag = {};
+            // Latch only the initial free press. Ctrl during editing, resizing
+            // or replacing an existing selection never requests a copy.
+            m_selectionDrag.copyOnRelease = allowsQuickCopyDrag()
+                && event->modifiers() == Qt::ControlModifier;
             m_selectionStart = event->pos();
             m_selectionEnd = event->pos();
             m_selectionAnchorScreenRect = monitorRectAt(event->pos());
@@ -3357,13 +3260,18 @@ void CaptureOverlay::mousePressEvent(QMouseEvent *event)
                 setToolSettingsDrawerVisible(false);
             return;
         }
+        if (m_textEdit && m_textEdit->isVisible()) {
+            cancelTextEdit();
+            m_textJustCommitted = false;
+            return;
+        }
         // Step back one level per right click: put the drawing tool away,
         // then drop the selected object, then clear the region.
         if (m_selectionComplete && m_annotationEngine && m_resizeMode == ResNone
             && !m_isDraggingAnnotation && !m_isRotatingAnnotation && !m_isResizingShape
-            && !m_isResizingTextAnnotation && (!m_textEdit || !m_textEdit->isVisible())) {
+            && !m_isResizingTextAnnotation) {
             if (m_annotationEngine->currentTool() != AnnotationEngine::None) {
-                m_annotationEngine->setCurrentTool(AnnotationEngine::None);
+                setAnnotationTool(AnnotationEngine::None);
                 if (m_toolbar)
                     m_toolbar->selectTool(AnnotationEngine::None);
                 updateCounterQuickSettings();
@@ -3392,6 +3300,9 @@ void CaptureOverlay::resetGestureState()
     // A capture can end or restart while a mouse gesture is still held. Stale
     // flags would swallow the next capture's first mouse release.
     m_resizeMode = ResNone;
+    if (m_selectionDrag.moving)
+        setCursor(Qt::CrossCursor);
+    m_selectionDrag = {};
     m_isDraggingAnnotation = false;
     m_isRotatingAnnotation = false;
     m_isResizingTextAnnotation = false;
@@ -3413,7 +3324,7 @@ void CaptureOverlay::undoOrRedoAnnotation(bool redo)
         m_annotationEngine->redo();
     else
         m_annotationEngine->undo();
-    updateCounterQuickSettings(); // the selected shape's fill may have changed
+    updateCounterQuickSettings();
     update();
     updateUndoRedoState();
 }
@@ -3443,7 +3354,7 @@ void CaptureOverlay::startAnnotationMove(int index, const QPoint &pos)
     m_annotationEngine->setSelectedIndex(index);
     m_annotationEngine->beginMove(index);
     setCursor(Qt::SizeAllCursor);
-    updateCounterQuickSettings(); // the fill option follows the selection
+    updateCounterQuickSettings();
     update();
 }
 
@@ -3495,10 +3406,13 @@ bool CaptureOverlay::handleAnnotationPress(const QPoint &pos, Qt::KeyboardModifi
 {
     if (!m_annotationEngine)
         return false;
+    const bool pick = modifiers.testFlag(Qt::ControlModifier);
+    if (pick && m_textEdit && m_textEdit->isVisible())
+        commitText(); // Ending an edit can change annotation indices.
     const int hit = m_annotationEngine->findAnnotationAt(pos);
     if (hit < 0)
         return false;
-    if (m_annotationEngine->currentTool() == AnnotationEngine::Text
+    if (!pick && m_annotationEngine->currentTool() == AnnotationEngine::Text
         && m_annotationEngine->isTextAnnotation(hit)) {
         beginEditExistingText(hit);
         m_ignoreNextMouseRelease = true;
@@ -3507,7 +3421,7 @@ bool CaptureOverlay::handleAnnotationPress(const QPoint &pos, Qt::KeyboardModifi
     // A drawing tool draws, even over other annotations; brushing past one
     // must not select it and drop the tool. The selected annotation can still
     // be dragged, and Ctrl+click picks any other one, keeping the tool.
-    if (!(modifiers & Qt::ControlModifier) && hit != m_annotationEngine->selectedIndex()) {
+    if (!pick && hit != m_annotationEngine->selectedIndex()) {
         if (!OnboardingTips::isSeen(OnboardingTips::CtrlMoveTip)) {
             OnboardingTips::markSeen(OnboardingTips::CtrlMoveTip);
             hintBubble()->showTip(TranslationManager::tr("tipCtrlMove"),
@@ -3653,7 +3567,7 @@ void CaptureOverlay::mouseMoveEvent(QMouseEvent *event)
     noteCaptureInput();
     // In Eyedropper mode — only repaint the preview circle + color label
     if (m_eyedropperActive) {
-        constexpr int EyedropperRepaintMargin = 120;
+        constexpr int EyedropperRepaintMargin = 210;
         const QPoint previousPosition = m_hasCrosshairPosition
             ? m_crosshairPosition : event->pos();
         m_crosshairPosition = event->pos();
@@ -3677,8 +3591,9 @@ void CaptureOverlay::mouseMoveEvent(QMouseEvent *event)
             if (manualSelectionAllowed()) {
                 setHoveredWindowRect(QRect());
                 m_isSelecting = true;
+                m_selectionDrag = {};
                 m_selectionStart = m_windowSnapPressPosition;
-                m_selectionEnd = event->pos();
+                m_selectionDrag.update(m_selectionStart, m_selectionEnd, event->pos(), rect());
                 m_selectionAnchorScreenRect = monitorRectAt(m_windowSnapPressPosition);
                 hideToolbar();
             } else {
@@ -3866,7 +3781,7 @@ void CaptureOverlay::mouseMoveEvent(QMouseEvent *event)
 
     if (m_isSelecting) {
         const QRect previousSelection = normalizedSelectionRect();
-        m_selectionEnd = event->pos();
+        m_selectionDrag.update(m_selectionStart, m_selectionEnd, event->pos(), rect());
         updateOverlayRegion(selectionUpdateRegion(
             previousSelection, normalizedSelectionRect(), rect()));
     } else if (m_selectionComplete && m_annotationEngine &&
@@ -3984,10 +3899,14 @@ void CaptureOverlay::mouseReleaseEvent(QMouseEvent *event)
         if (m_isSelecting) {
             m_isSelecting = false;
             m_resizeMode = ResNone; // also when the region was too small
-            m_selectionEnd = event->pos();
-            QRect selRect = normalizedSelectionRect();
+            m_selectionDrag.update(m_selectionStart, m_selectionEnd, event->pos(), rect());
+            if (m_selectionDrag.moving)
+                setCursor(Qt::CrossCursor);
+            const bool copyOnRelease = m_selectionDrag.copyOnRelease;
+            m_selectionDrag = {};
+            const QRect selRect = normalizedSelectionRect();
             if (selRect.width() > 10 && selRect.height() > 10) {
-                completeSelection(selRect);
+                completeSelection(selRect, copyOnRelease);
                 return;
             }
             update();
@@ -4014,6 +3933,38 @@ void CaptureOverlay::mouseReleaseEvent(QMouseEvent *event)
     }
 }
 
+void CaptureOverlay::wheelEvent(QWheelEvent *event)
+{
+    const QPoint pos = event->position().toPoint();
+    const int width = m_annotationEngine ? m_annotationEngine->wheelStrokeWidth() : 0;
+    if (!width || !m_quickPenWidthSlider || !m_selectionComplete || m_eyedropperActive
+        || event->modifiers() != Qt::NoModifier || event->angleDelta().y() == 0
+        || isShortcutSheetOpen() || isOverlayUiAt(pos) || !normalizedSelectionRect().contains(pos)
+        || (m_textEdit && m_textEdit->isVisible())
+        || (m_recordingDrawer && m_recordingDrawer->isVisible())) {
+        event->ignore();
+        return;
+    }
+    event->accept();
+    m_widthWheelDelta += event->angleDelta().y();
+    const int steps = m_widthWheelDelta / 120;
+    m_widthWheelDelta %= 120;
+    if (!steps)
+        return;
+    const int value = qBound(m_quickPenWidthSlider->minimum(), width + steps,
+                             m_quickPenWidthSlider->maximum());
+    if (value == width)
+        return;
+    // A new selection can discard a previously selected object while the
+    // drawer is closed. Make sure this step still emits valueChanged.
+    if (m_quickPenWidthSlider->value() != width)
+        updateCounterQuickSettings();
+    m_quickPenWidthSlider->setValue(value);
+    m_annotationEngine->finishPropertyEdit();
+    QToolTip::showText(event->globalPosition().toPoint(), QString::number(value) + " px", this, {}, 600);
+    update();
+}
+
 void CaptureOverlay::keyPressEvent(QKeyEvent *event)
 {
     noteCaptureInput();
@@ -4028,6 +3979,31 @@ void CaptureOverlay::keyPressEvent(QKeyEvent *event)
     if ((event->text() == QLatin1String("?") || event->key() == Qt::Key_F1)
         && (!m_textEdit || !m_textEdit->isVisible())) {
         toggleShortcutSheet();
+        return;
+    }
+    if (m_isSelecting && event->key() == Qt::Key_Space && !m_eyedropperActive
+        && (!m_textEdit || !m_textEdit->isVisible())) {
+        if (!event->isAutoRepeat()) {
+            QSettings settings("EShot", "EShot");
+            if (spaceMovesSelection(settings, event->modifiers())) {
+                m_selectionDrag.moving = true;
+                setCursor(Qt::SizeAllCursor);
+            }
+        }
+        if (m_selectionDrag.moving) {
+            event->accept();
+            return;
+        }
+    }
+    if (m_eyedropperActive && event->key() == Qt::Key_C && event->modifiers() == Qt::ControlModifier) {
+        const QPoint pixel = logicalToSnapshot(m_crosshairPosition);
+        if (m_eyedropperImage.rect().contains(pixel)) {
+            const QString hex = m_eyedropperImage.pixelColor(pixel).name(QColor::HexRgb).toUpper();
+            QGuiApplication::clipboard()->setText(hex);
+            m_eyedropperActive = false;
+            m_eyedropperImage = {};
+            update();
+        }
         return;
     }
     // Shift durumunu annotation engine'e bildir
@@ -4071,11 +4047,14 @@ void CaptureOverlay::keyPressEvent(QKeyEvent *event)
             onClose();
         }
     } else if (matchesOverlayShortcut(event, QStringLiteral("actionCopy"), QStringLiteral("Ctrl+C"))) {
-        if (m_selectionComplete)
+        if (m_selectionComplete && !event->isAutoRepeat())
             onCopyToClipboard();
     } else if (matchesOverlayShortcut(event, QStringLiteral("actionSave"), QStringLiteral("Ctrl+S"))) {
         if (m_selectionComplete)
             onSave();
+    } else if (matchesOverlayShortcut(event, QStringLiteral("actionSaveAs"), QStringLiteral("Ctrl+Shift+S"))) {
+        if (m_selectionComplete)
+            onSave(true);
     } else if (matchesOverlayShortcut(event, QStringLiteral("actionUndo"), QStringLiteral("Ctrl+Z"))) {
         undoOrRedoAnnotation(false);
     } else if (matchesOverlayShortcut(event, QStringLiteral("actionRedo"), QStringLiteral("Ctrl+Shift+Z"))) {
@@ -4083,10 +4062,11 @@ void CaptureOverlay::keyPressEvent(QKeyEvent *event)
     } else if (m_selectionComplete && m_annotationEngine && m_annotationEngine->selectedIndex() >= 0
                && (!m_textEdit || !m_textEdit->isVisible())
                && matchesOverlayShortcut(event, QStringLiteral("actionDuplicate"), QStringLiteral("Ctrl+D"))) {
-        const int copy = m_annotationEngine->duplicateAnnotation(m_annotationEngine->selectedIndex(),
-                                                                 QPoint(16, 16));
+        const int copy = m_annotationEngine->duplicateInSelection(m_annotationEngine->selectedIndex(),
+                                                                  normalizedSelectionRect());
         if (copy >= 0) {
             m_annotationEngine->setSelectedIndex(copy);
+            updateCounterQuickSettings();
             update();
             updateUndoRedoState();
         }
@@ -4111,6 +4091,7 @@ void CaptureOverlay::keyPressEvent(QKeyEvent *event)
         if (selectedAnnotation >= 0
             && (event->key() == Qt::Key_Delete || event->key() == Qt::Key_Backspace)) {
             m_annotationEngine->removeAnnotation(selectedAnnotation);
+            updateCounterQuickSettings();
             update();
             updateUndoRedoState();
             return;
@@ -4147,6 +4128,14 @@ void CaptureOverlay::keyPressEvent(QKeyEvent *event)
 
 void CaptureOverlay::keyReleaseEvent(QKeyEvent *event)
 {
+    if (event->key() == Qt::Key_Space && m_selectionDrag.moving) {
+        if (!event->isAutoRepeat()) {
+            m_selectionDrag.moving = false;
+            setCursor(Qt::CrossCursor);
+        }
+        event->accept();
+        return;
+    }
     if (event->key() == Qt::Key_Shift && m_annotationEngine) {
         m_annotationEngine->setShiftHeld(false);
     }
@@ -4331,8 +4320,6 @@ QPixmap CaptureOverlay::getSelectedPixmap(qreal *outputScaleOut)
     if (selRect.isEmpty()) return QPixmap();
     // Crop at full physical resolution (selRect is logical).
     const QRect globalSelection = selRect.translated(m_virtualDesktopRect.topLeft());
-    QSettings(QStringLiteral("EShot"), QStringLiteral("EShot"))
-        .setValue(QStringLiteral("lastCaptureRegion"), globalSelection);
     const qreal outputScale = m_screenImages.isEmpty()
         ? m_dpr : captureSelectionScale(m_screenImages, globalSelection);
     QPixmap result = m_screenImages.isEmpty()
@@ -4635,6 +4622,11 @@ void CaptureOverlay::cancelCapture()
 
 void CaptureOverlay::releaseCaptureBuffers()
 {
+    // Close the debounce window before settings can be exported, imported
+    // or read by the next capture or recording.
+    if (m_settingsWriter)
+        m_settingsWriter->flush();
+    m_captureSavePath.clear();
     if (m_screenViews)
         m_screenViews->hideViews();
     m_eyedropperImage = QImage();
@@ -4655,6 +4647,8 @@ void CaptureOverlay::beginTextEditAt(const QPoint &pos)
         m_textJustCommitted = false;
     }
 
+    if (!m_editingExistingText)
+        m_styleBeforeTextEdit = m_annotationEngine->currentTextStyle();
     {
         QSignalBlocker fontBlocker(m_textInlineFontCombo);
         QSignalBlocker sizeBlocker(m_textInlineSizeSpin);
@@ -4668,10 +4662,8 @@ void CaptureOverlay::beginTextEditAt(const QPoint &pos)
     m_textEdit->clear();
     if (m_textFocusProxy)
         m_textFocusProxy->clear();
-    m_textEdit->setFixedHeight(30);
-    updateTextEditorStyle();
-    moveTextEditorTo(pos);
     m_textEdit->show();
+    moveTextEditorTo(pos);
     if (m_textEditPanel)
         m_textEditPanel->show();
     updateTextEditPanelPosition();
@@ -4831,17 +4823,27 @@ void CaptureOverlay::moveTextEditorTo(const QPoint &pos)
     if (!m_textEdit)
         return;
 
-    QRect selRect = normalizedSelectionRect();
-    const int editWidth = qBound(80, selRect.width() - 8, 260);
-    const int editHeight = qMax(30, m_textEdit->height());
-    const int minX = selRect.left() + 4;
-    const int maxX = qMax(minX, selRect.right() - editWidth - 4);
-    const int minY = selRect.top() + 4;
-    const int maxY = qMax(minY, selRect.bottom() - editHeight - 4);
-    int x = qBound(minX, pos.x(), maxX);
-    int y = qBound(minY, pos.y(), maxY);
-    m_textEditPosition = QPoint(x, y);
-    m_textEdit->setGeometry(x, y, editWidth, editHeight);
+    m_textEditOrigin = pos;
+    updateTextEditorGeometry();
+}
+
+void CaptureOverlay::updateTextEditorGeometry()
+{
+    if (!m_textEdit || m_textEdit->isHidden())
+        return;
+    const QRect selection = normalizedSelectionRect();
+    if (selection.isEmpty())
+        return;
+    // Match the committed label's origin. Grow until the selection edge,
+    // then let the editor scroll without inserting extra line breaks.
+    const QSize size = (m_textEdit->contentSize() + QSize(2, 1))
+        .expandedTo(QSize(80, 30)).boundedTo(selection.size());
+    const int pad = TextAnnotationPaint::Padding;
+    const QPoint topLeft(
+        qBound(selection.left(), m_textEditOrigin.x() - pad, selection.right() - size.width() + 1),
+        qBound(selection.top(), m_textEditOrigin.y() - pad, selection.bottom() - size.height() + 1));
+    m_textEditPosition = topLeft + QPoint(pad, pad);
+    m_textEdit->setGeometry(QRect(topLeft, size));
     updateTextEditPanelPosition();
 }
 
@@ -4849,19 +4851,8 @@ void CaptureOverlay::updateTextEditorStyle()
 {
     if (!m_textEdit || !m_annotationEngine)
         return;
-
-    QFont textFont(m_annotationEngine->textFontFamily(), m_annotationEngine->textFontSize());
-    textFont.setBold(m_annotationEngine->textBold());
-    m_textEdit->setFont(textFont);
-    m_textEdit->setStyleSheet(QString(R"(
-        QTextEdit {
-            background-color: rgba(0, 0, 0, 180);
-            color: %1;
-            border: 2px solid #d8d4ce;
-            border-radius: 4px;
-            padding: 4px 8px;
-        }
-    )").arg(m_annotationEngine->color().name()));
+    m_textEdit->setTextStyle(m_annotationEngine->currentTextStyle());
+    updateTextEditorGeometry();
 }
 
 void CaptureOverlay::updateTextEditPanelPosition()
@@ -4893,6 +4884,25 @@ void CaptureOverlay::updateTextEditPanelPosition()
     m_textEditPanel->move(x, y);
     m_textEditPanel->raise();
     m_textEdit->raise();
+}
+
+void CaptureOverlay::setAnnotationTool(AnnotationEngine::Tool tool)
+{
+    // Existing labels can also be edited while a different tool is active.
+    const auto previous = m_annotationEngine->currentTool();
+    if (tool == previous)
+        return;
+    if (m_textEdit && m_textEdit->isVisible())
+        commitText();
+    m_annotationEngine->setCurrentTool(tool);
+    if (tool == AnnotationEngine::Text) {
+        m_colorBeforeTextTool = m_annotationEngine->color();
+        const QSettings settings("EShot", "EShot");
+        applyTextStyleToEngine(TextStyleSettings::read(settings, m_colorBeforeTextTool));
+    } else if (previous == AnnotationEngine::Text && m_colorBeforeTextTool.isValid()) {
+        m_annotationEngine->setColor(m_colorBeforeTextTool);
+        m_toolbar->setColor(m_colorBeforeTextTool);
+    }
 }
 
 void CaptureOverlay::applyTextStyleToEngine(const AnnotationEngine::TextStyle &style)
@@ -4928,11 +4938,12 @@ void CaptureOverlay::beginEditExistingText(int index)
     applyTextStyleToEngine(m_annotationEngine->textStyleOf(index));
     m_editingExistingText = true;
     m_annotationEngine->setSelectedIndex(-1);
+    updateCounterQuickSettings();
     m_annotationEngine->setHiddenIndex(index);
 
     beginTextEditAt(anchor);
-    m_textEditStartPosition = m_textEditPosition;
     m_textEdit->setPlainText(text);
+    m_textEditStartPosition = m_textEditPosition;
     QTextCursor cursor = m_textEdit->textCursor();
     cursor.movePosition(QTextCursor::End);
     m_textEdit->setTextCursor(cursor);
@@ -5007,7 +5018,9 @@ void CaptureOverlay::refreshTextStyleButtons()
 void CaptureOverlay::commitText()
 {
     if (!m_textEdit || m_textEdit->isHidden()) return;
-    QString text = m_textEdit->toPlainText().trimmed();
+    QString text = m_textEdit->toPlainText();
+    if (text.trimmed().isEmpty())
+        text.clear();
     if (m_editingExistingText && m_annotationEngine) {
         // Clearing an existing label deletes it.
         m_annotationEngine->updateTextAnnotation(m_annotationEngine->hiddenIndex(), text,
@@ -5018,8 +5031,12 @@ void CaptureOverlay::commitText()
         updateUndoRedoState();
     } else if (!text.isEmpty() && m_annotationEngine) {
         m_annotationEngine->addTextAnnotation(m_textEditPosition, text);
+        QSettings settings("EShot", "EShot");
+        TextStyleSettings::write(settings, m_annotationEngine->currentTextStyle());
         update();
         updateUndoRedoState();
+    } else if (m_annotationEngine) {
+        applyTextStyleToEngine(m_styleBeforeTextEdit);
     }
     releaseTextKeyboardFocus();
     m_textEdit->hide();
@@ -5036,6 +5053,8 @@ void CaptureOverlay::cancelTextEdit()
     if (m_editingExistingText) {
         finishExistingTextEdit();
         update();
+    } else if (m_textEdit && !m_textEdit->isHidden() && m_annotationEngine) {
+        applyTextStyleToEngine(m_styleBeforeTextEdit);
     }
     if (m_textEdit) {
         releaseTextKeyboardFocus();
@@ -5068,15 +5087,13 @@ bool CaptureOverlay::matchesOverlayShortcut(QKeyEvent *event, const QString &key
     QKeySequence pressed(static_cast<int>(relevantMods) | event->key());
     // Resolved once per capture (cache cleared in startCaptureInternal)
     // instead of opening QSettings on every key event.
-    QKeySequence target = m_overlayShortcutCache.value(key);
-    if (target.isEmpty()) {
+    auto target = m_overlayShortcutCache.find(key);
+    if (target == m_overlayShortcutCache.end()) {
         QSettings s("EShot", "EShot");
         const QString configured = s.value(QStringLiteral("overlayShortcut/%1").arg(key), fallback).toString().trimmed();
-        if (!configured.isEmpty())
-            target = QKeySequence(configured);
-        m_overlayShortcutCache.insert(key, target);
+        target = m_overlayShortcutCache.insert(key, QKeySequence(configured));
     }
-    return !target.isEmpty() && target.matches(pressed) == QKeySequence::ExactMatch;
+    return !target->isEmpty() && target->matches(pressed) == QKeySequence::ExactMatch;
 }
 
 void CaptureOverlay::selectAnnotationTool(int toolId)
@@ -5096,6 +5113,7 @@ void CaptureOverlay::onEyedropperRequested()
     ensureComposedSnapshot();
     if (m_eyedropperImage.isNull() && !m_screenSnapshot.isNull())
         m_eyedropperImage = m_screenSnapshot.toImage();
+    m_crosshairPosition = capturePositionFromGlobal(QCursor::pos());
     m_eyedropperActive = true;
     setCursor(Qt::CrossCursor);
     update();
@@ -5151,10 +5169,15 @@ void CaptureOverlay::restoreAfterModalDialog()
 
     QPointer<CaptureOverlay> self(this);
     QTimer::singleShot(0, this, [self]() {
-        if (!self)
+        if (!self || !self->isVisible())
             return;
         self->raise();
-        self->acquireCaptureKeyboardFocus();
+        if (self->m_textEdit && self->m_textEdit->isVisible()) {
+            self->updateTextEditorStyle();
+            self->acquireTextKeyboardFocus();
+        } else {
+            self->acquireCaptureKeyboardFocus();
+        }
     });
 }
 
@@ -5163,35 +5186,15 @@ void CaptureOverlay::onGoogleLensRequested()
     QPixmap pix = getSelectedPixmap();
     if (pix.isNull()) return;
 
-    if (m_googleLensUploader) {
-        m_googleLensUploader->disconnect(this);
-        m_googleLensUploader->cancel();
-        m_googleLensUploader->deleteLater();
-        m_googleLensUploader = nullptr;
-    }
-    if (!m_visualSearchImagePath.isEmpty()) {
-        QFile::remove(m_visualSearchImagePath);
-        m_visualSearchImagePath.clear();
-    }
-
-    const quint64 generation = m_visualSearchOperations.begin();
+    const quint64 generation = cancelVisualSearch();
     m_visualSearchUploadFallbacks = VisualSearchUploadFallbackState();
     QImage uploadImage = pix.toImage();
     const QSize uploadSize = visualSearchUploadSize(uploadImage.size());
     if (uploadSize != uploadImage.size())
         uploadImage = uploadImage.scaled(uploadSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-    QTemporaryFile uploadFile(QDir::tempPath() + QStringLiteral("/eshot_visual_search_XXXXXX.jpg"));
-    uploadFile.setAutoRemove(false);
-    if (!uploadFile.open()) {
-        QMessageBox::warning(this, TranslationManager::visualSearchFailed(),
-                             TranslationManager::visualSearchTempCreateError());
-        return;
-    }
-    m_visualSearchImagePath = uploadFile.fileName();
-    uploadFile.close();
-    if (!uploadImage.save(m_visualSearchImagePath, "JPEG", 88)) {
-        QFile::remove(m_visualSearchImagePath);
-        m_visualSearchImagePath.clear();
+    m_visualSearchImage = saveTemporaryImage(uploadImage, QStringLiteral("eshot_visual_search_XXXXXX.jpg"),
+                                             "JPEG", 88);
+    if (!m_visualSearchImage) {
         QMessageBox::warning(this, TranslationManager::visualSearchFailed(),
                              TranslationManager::visualSearchTempPrepareError());
         return;
@@ -5213,25 +5216,15 @@ void CaptureOverlay::startNextVisualSearchUpload(quint64 generation, VisualSearc
     VisualSearchUploadProvider fallbackProvider;
     if (!m_visualSearchUploadFallbacks.takeNext(&fallbackProvider)) {
         const QString details = m_visualSearchUploadFallbacks.failureSummary();
-        clearVisualSearchUpload();
+        m_visualSearchImage.reset();
         QMessageBox::warning(this, TranslationManager::uploadFailed(),
                              TranslationManager::visualSearchUploadUnavailable(details));
         restoreAfterModalDialog();
         return;
     }
 
-    ImageUploader::Provider imageProvider = ImageUploader::Provider::Catbox;
-    switch (fallbackProvider) {
-    case VisualSearchUploadProvider::Catbox:
-        imageProvider = ImageUploader::Provider::Catbox;
-        break;
-    case VisualSearchUploadProvider::Uguu:
-        imageProvider = ImageUploader::Provider::Uguu;
-        break;
-    case VisualSearchUploadProvider::TmpFiles:
-        imageProvider = ImageUploader::Provider::TmpFiles;
-        break;
-    }
+    const auto imageProvider = fallbackProvider == VisualSearchUploadProvider::Uguu
+        ? ImageUploader::Provider::Uguu : ImageUploader::Provider::TmpFiles;
 
     m_googleLensUploader = ImageUploader::create(imageProvider, this);
     if (!m_googleLensUploader) {
@@ -5249,10 +5242,15 @@ void CaptureOverlay::startNextVisualSearchUpload(quint64 generation, VisualSearc
         if (!self || !m_visualSearchOperations.isCurrent(generation) || m_googleLensUploader != uploader)
             return;
         const bool browserOpened = QDesktopServices::openUrl(visualSearchResultUrl(provider, QUrl(url)));
+        if (!self || !m_visualSearchOperations.isCurrent(generation))
+            return;
         uploader->deleteLater();
         m_googleLensUploader = nullptr;
-        clearVisualSearchUpload();
-        if (!browserOpened) {
+        m_visualSearchImage.reset();
+        if (browserOpened) {
+            releaseCaptureBuffers();
+            m_selectionComplete = false;
+        } else {
             QMessageBox::warning(this, TranslationManager::visualSearchBrowserLaunchTitle(),
                                  TranslationManager::visualSearchBrowserLaunchError());
             restoreAfterModalDialog();
@@ -5270,16 +5268,21 @@ void CaptureOverlay::startNextVisualSearchUpload(quint64 generation, VisualSearc
                 startNextVisualSearchUpload(generation, provider);
         });
     });
-    uploader->setImagePath(m_visualSearchImagePath);
+    uploader->setImageFile(m_visualSearchImage);
     uploader->upload();
 }
 
-void CaptureOverlay::clearVisualSearchUpload()
+quint64 CaptureOverlay::cancelVisualSearch()
 {
-    if (!m_visualSearchImagePath.isEmpty()) {
-        QFile::remove(m_visualSearchImagePath);
-        m_visualSearchImagePath.clear();
+    const quint64 generation = m_visualSearchOperations.begin();
+    if (m_googleLensUploader) {
+        m_googleLensUploader->disconnect(this);
+        m_googleLensUploader->cancel();
+        m_googleLensUploader->deleteLater();
+        m_googleLensUploader = nullptr;
     }
+    m_visualSearchImage.reset();
+    return generation;
 }
 
 void CaptureOverlay::onRecordRequested()
@@ -5473,40 +5476,22 @@ void CaptureOverlay::selectMonitorAt(const QPoint &pos)
     QRect monitorRect = monitorRectAt(pos);
     if (monitorRect.isEmpty()) return;
 
-    if (m_textEdit) m_textEdit->hide();
+    if (m_textEdit && !m_textEdit->isHidden())
+        cancelTextEdit();
     if (m_textFocusProxy) m_textFocusProxy->hide();
     if (m_annotationEngine) m_annotationEngine->clear();
 
-    m_isSelecting = false;
-    m_selectionComplete = true;
-    m_windowSnapClickPending = false;
-    setHoveredWindowRect(QRect());
-    m_pressedWindowRect = QRect();
     m_isDraggingAnnotation = false;
-    m_resizeMode = ResNone;
-    m_selectionStart = monitorRect.topLeft();
-    m_selectionEnd = monitorRect.bottomRight();
-    m_selectionAnchorScreenRect = monitorRect;
-
-    if (m_captureMode == ModeRecording) {
-        finishCapture();
-        return;
-    }
-
-    applyAutoSelectionLock();
-    showToolbar();
-    if (shouldRestoreCaptureKeyboardFocus(
-            isVisible(), m_selectionComplete,
-            m_textEdit && m_textEdit->isVisible())) {
-        acquireCaptureKeyboardFocus();
-    }
-    updateUndoRedoState();
-    updateCursor(pos);
-
-    update();
+    completeSelection(monitorRect);
 }
 
-void CaptureOverlay::completeSelection(const QRect &selectionRect)
+bool CaptureOverlay::allowsQuickCopyDrag() const
+{
+    return m_captureMode == ModeNormal && m_selectionMode == CaptureSelectionMode::FreeRegion
+        && m_captureSavePath.isEmpty();
+}
+
+void CaptureOverlay::completeSelection(const QRect &selectionRect, bool copyOnRelease)
 {
     const QRect bounded = selectionRect.intersected(rect());
     if (bounded.width() <= 10 || bounded.height() <= 10)
@@ -5529,11 +5514,13 @@ void CaptureOverlay::completeSelection(const QRect &selectionRect)
         return;
     }
 
-    if (m_instantCopyAfterSelection) {
+    if (m_instantCopyAfterSelection || copyOnRelease) {
         // Copy and finish here so the result is composed only once.
         const QPixmap result = getSelectedPixmap();
-        if (!result.isNull())
-            QGuiApplication::clipboard()->setPixmap(result);
+        if (result.isNull())
+            return;
+        QGuiApplication::clipboard()->setPixmap(result);
+        rememberSelection();
         finishCapture(result);
         return;
     }
@@ -5560,15 +5547,10 @@ void CaptureOverlay::applyAutoSelectionLock()
 
 void CaptureOverlay::onToolSelected(int toolId)
 {
-    // Another tool (e.g. the eraser) changes the annotation list under an
-    // open label editor; finish the edit first.
-    if (m_textEdit && m_textEdit->isVisible() && m_annotationEngine
-        && toolId != m_annotationEngine->currentTool())
-        commitText();
     if (toolId == AnnotationEngine::Blur || toolId == AnnotationEngine::Pixelate)
         ensureComposedSnapshot();
     if (m_annotationEngine) {
-        m_annotationEngine->setCurrentTool(static_cast<AnnotationEngine::Tool>(toolId));
+        setAnnotationTool(static_cast<AnnotationEngine::Tool>(toolId));
         m_annotationEngine->setSelectedIndex(-1);
     }
     updateCounterQuickSettings();
@@ -5678,7 +5660,10 @@ void CaptureOverlay::toggleShortcutSheet()
         const QRect monitor = m_selectionComplete
             ? monitorRectAt(normalizedSelectionRect().center())
             : monitorRectAt(capturePositionFromGlobal(QCursor::pos()));
-        m_shortcutSheet->open(monitor, m_selectionMode == CaptureSelectionMode::Window);
+        QSettings settings("EShot", "EShot");
+        m_shortcutSheet->open(monitor, m_selectionMode == CaptureSelectionMode::Window,
+                              allowsQuickCopyDrag(), manualSelectionAllowed()
+                                  && spaceMovesSelection(settings, Qt::NoModifier));
     }
     update();
     // The panel button took focus; keep keys (Esc, ?) on the canvas.
@@ -5783,54 +5768,63 @@ void CaptureOverlay::showToolOnboarding(int toolId)
     }
 }
 
+void CaptureOverlay::rememberSelection()
+{
+    QSettings(QStringLiteral("EShot"), QStringLiteral("EShot"))
+        .setValue(QStringLiteral("lastCaptureRegion"),
+                  normalizedSelectionRect().translated(m_virtualDesktopRect.topLeft()));
+}
+
 void CaptureOverlay::onCopyToClipboard()
 {
     QPixmap result = getSelectedPixmap();
     if (result.isNull()) return;
     QGuiApplication::clipboard()->setPixmap(result);
 
+    rememberSelection();
     // Close overlay if closeAfterCopy is enabled
     if (m_closeAfterCopy) {
         finishCapture(result);
     }
 }
 
-void CaptureOverlay::onSave()
+void CaptureOverlay::onSave(bool saveAs)
 {
     QPixmap result = getSelectedPixmap();
     if (result.isNull()) return;
 
     QString error;
-    if (!saveScreenshotFile(result, true, &error)) {
+    QString target = m_captureSavePath;
+    if (saveAs) {
+        const QSettings settings("EShot", "EShot");
+        const QString directory = ComponentPaths::outputDirectory(settings, ComponentPaths::Output::Screenshot);
+        const QString pattern = settings.value("filenamePattern", "Screenshot_%Y-%M-%D_%h-%m-%s").toString();
+        const QString baseName = resolveFilenamePattern(pattern);
+        hideForModalDialog();
+        target = ScreenshotFile::choosePath(nullptr, directory, baseName,
+                                             settings.value("imageFormat", "PNG").toString());
+        if (target.isEmpty()) {
+            restoreAfterModalDialog();
+            return;
+        }
+    }
+    if (!saveScreenshotFile(result, target, &error)) {
+        if (saveAs)
+            restoreAfterModalDialog();
         // Explains Controlled folder access when that is the likely cause and
         // keeps the image on the clipboard.
         ProtectedFolderHint::warnScreenshotSaveFailed(this, TranslationManager::errTitle(),
                                                       m_lastFailedSavePath, result, error);
         return;
     }
+    rememberSelection();
     finishCapture(result);
 }
 
-bool CaptureOverlay::saveScreenshotFile(const QPixmap &result, bool useCliPath, QString *error)
+bool CaptureOverlay::saveScreenshotFile(const QPixmap &result, const QString &target, QString *error)
 {
     QSettings s("EShot", "EShot");
-    QString cliFullPath = useCliPath ? s.value("cliSaveFullPath").toString() : QString();
-    // A --save path belongs to that one capture. If it was cancelled or
-    // copied instead, a much later Save must not overwrite that file.
-    const qint64 requestedAt = s.value("cliSaveRequestedAt", 0).toLongLong();
-    if (QDateTime::currentSecsSinceEpoch() - requestedAt > 300)
-        cliFullPath.clear();
-    if (useCliPath) {
-        s.remove("cliSaveFullPath");
-        s.remove("cliSaveRequestedAt");
-    }
-    QString path = s.contains("screenshotSavePath")
-        ? s.value("screenshotSavePath").toString().trimmed()
-        : QDir(ComponentPaths::defaultSaveDirectory()).filePath(QStringLiteral("Screenshots"));
-    if (path.isEmpty())
-        path = s.value("savePath", ComponentPaths::defaultSaveDirectory()).toString();
-    if (path.trimmed().isEmpty())
-        path = ComponentPaths::defaultSaveDirectory();
+    const QString path = ComponentPaths::outputDirectory(s, ComponentPaths::Output::Screenshot);
     QString format = s.value("imageFormat", "PNG").toString();
     int quality = s.value("imageQuality", 95).toInt();
     QString pattern = s.value("filenamePattern", "Screenshot_%Y-%M-%D_%h-%m-%s").toString();
@@ -5839,8 +5833,8 @@ bool CaptureOverlay::saveScreenshotFile(const QPixmap &result, bool useCliPath, 
     bool copyPathAfterSave = s.value("copyPathAfterSave", false).toBool();
 
     QString filename;
-    if (!cliFullPath.isEmpty()) {
-        filename = cliFullPath;
+    if (!target.isEmpty()) {
+        filename = target;
         QFileInfo fi(filename);
         if (!fi.absoluteDir().exists() && !QDir().mkpath(fi.absolutePath())) {
             m_lastFailedSavePath = filename;
@@ -5871,13 +5865,7 @@ bool CaptureOverlay::saveScreenshotFile(const QPixmap &result, bool useCliPath, 
         }
     }
 
-    bool saved = false;
-    if (format == "PNG") saved = result.save(filename, "PNG");
-    else if (format == "JPEG") saved = result.save(filename, "JPEG", quality);
-    else if (format == "BMP") saved = result.save(filename, "BMP");
-    else saved = result.save(filename);
-
-    if (saved) {
+    if (ScreenshotFile::write(result, filename, format, quality)) {
         qDebug() << "[CaptureOverlay] Saved:" << filename;
         emit captureSaved(filename);
         if (copyPathAfterSave) {

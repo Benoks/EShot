@@ -198,6 +198,52 @@ private slots:
         QVERIFY(!settings.contains("videoQualityPreset"));
     }
 
+    void independentCustomValuesSurviveNamedPresets()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto path = directory.filePath("custom.ini");
+        {
+            QSettings settings(path, QSettings::IniFormat);
+            settings.setValue("recordingMaxSide", 960);
+            settings.setValue("recordingFps", 22);
+            settings.setValue("videoRecordingCrf", 18);
+            settings.setValue("videoRecordingFps", 60);
+            applyGifQualityPreset(settings, RecordingQualityPreset::High);
+            applyGifQualityPreset(settings, RecordingQualityPreset::Small);
+            applyVideoQualityPreset(settings, RecordingQualityPreset::Balanced);
+            applyVideoQualityPreset(settings, RecordingQualityPreset::High);
+        }
+        QSettings settings(path, QSettings::IniFormat);
+        applyGifQualityPreset(settings, RecordingQualityPreset::Custom);
+        QCOMPARE(settings.value("recordingMaxSide").toInt(), 960);
+        QCOMPARE(settings.value("recordingFps").toInt(), 22);
+        QCOMPARE(loadVideoQualityPreset(settings), RecordingQualityPreset::High);
+        applyVideoQualityPreset(settings, RecordingQualityPreset::Custom);
+        QCOMPARE(settings.value("videoRecordingCrf").toInt(), 18);
+        QCOMPARE(settings.value("videoRecordingFps").toInt(), 60);
+
+        // Slider edits while Custom is active supersede the saved pair.
+        settings.setValue("videoRecordingFps", 48);
+        applyVideoQualityPreset(settings, RecordingQualityPreset::Custom);
+        applyVideoQualityPreset(settings, RecordingQualityPreset::Small);
+        applyVideoQualityPreset(settings, RecordingQualityPreset::Custom);
+        QCOMPARE(settings.value("videoRecordingFps").toInt(), 48);
+    }
+
+    void savedCustomGifAcceptsNonPresetSizesWithinRecorderLimits()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        QSettings settings(directory.filePath("prefs.ini"), QSettings::IniFormat);
+        rememberCustomGif(settings, {1024, 17});
+        applyGifQualityPreset(settings, RecordingQualityPreset::Custom);
+        QCOMPARE(settings.value("recordingMaxSide").toInt(), 1024);
+        QCOMPARE(settings.value("recordingFps").toInt(), 17);
+        rememberCustomGif(settings, {MaxGifMaxSide + 1, 17});
+        QVERIFY(!savedCustomGif(settings));
+    }
+
     void chosenCustomStaysCustomEvenWithPresetValues()
     {
         QTemporaryDir directory;

@@ -11,7 +11,6 @@ enum class VisualSearchProvider {
 };
 
 enum class VisualSearchUploadProvider {
-    Catbox,
     Uguu,
     TmpFiles,
 };

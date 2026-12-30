@@ -104,8 +104,6 @@ void VisualSearchTests::retriesTemporaryUploadProvidersInOrder()
     VisualSearchUploadProvider provider;
 
     QVERIFY(state.takeNext(&provider));
-    QCOMPARE(provider, VisualSearchUploadProvider::Catbox);
-    QVERIFY(state.takeNext(&provider));
     QCOMPARE(provider, VisualSearchUploadProvider::Uguu);
     QVERIFY(state.takeNext(&provider));
     QCOMPARE(provider, VisualSearchUploadProvider::TmpFiles);
@@ -115,11 +113,11 @@ void VisualSearchTests::retriesTemporaryUploadProvidersInOrder()
 void VisualSearchTests::reportsEveryTemporaryUploadFailure()
 {
     VisualSearchUploadFallbackState state;
-    state.recordFailure(QStringLiteral("Catbox"), QStringLiteral("Host unreachable"));
+    state.recordFailure(QStringLiteral("TmpFiles"), QStringLiteral("Host unreachable"));
     state.recordFailure(QStringLiteral("Uguu"), QStringLiteral("Timeout"));
 
     const QString summary = state.failureSummary();
-    QVERIFY(summary.contains(QStringLiteral("Catbox: Host unreachable")));
+    QVERIFY(summary.contains(QStringLiteral("TmpFiles: Host unreachable")));
     QVERIFY(summary.contains(QStringLiteral("Uguu: Timeout")));
 }
 

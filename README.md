@@ -60,6 +60,10 @@ Start a capture from the tray icon, `Print Screen`, a custom global shortcut, a 
 
 Double-clicking a screen during selection captures that complete monitor. The overlay adapts to tight spaces and scaled multi-monitor layouts.
 
+Right-click the color button to reuse one of your five most recent colors. With an annotation selected, **Quick Settings** shows its own line width, fill or blur strength. Changes to those properties apply to that object alone. Settings export includes text style, pen width, shape fill, blur strength and counter preferences. Recent colors and annotation content stay local.
+
+GIF and MP4 each remember the last **Custom** quality settings when you switch presets. Hover over the microphone icon in the recording panel to check the selected device and its volume or muted status.
+
 **Capture Last Region** (tray menu or its own hotkey) opens the overlay with the region you last copied or saved already selected: press `Enter` to copy it again, or draw and adjust first. Useful for documenting a process step by step.
 
 A left click on the tray icon opens the menu by default; **Settings → Capture → Tray icon click** can make it start a capture instead. A right click always opens the menu.
@@ -170,7 +174,7 @@ For the AUR package and the `.tar.gz` archive, files owned by the package manage
 
 ## Visual search
 
-Choose **Google Lens** or **Yandex Images** in Settings. EShot uploads only the selected region to a temporary public image host and opens the chosen visual-search provider with that temporary URL.
+Choose **Google Lens** or **Yandex Images** in Settings. EShot uploads only the selected region to a temporary public host, Uguu or, if that fails, TmpFiles.org. EShot sends the public URL to the search provider without using your upload account.
 
 Do not use visual search for private or sensitive screenshots.
 
@@ -182,7 +186,7 @@ OCR is powered by Tesseract. The first-run wizard can install English, the syste
 
 Anonymous providers work without credentials. Google Drive and Yandex Disk require OAuth access tokens; Allwebs requires a service API key. OAuth tokens are stored in the operating system credential store, never in EShot's plain-text settings file.
 
-`Ctrl+U` uploads in one step: the dialog starts uploading to the last used service right away and copies the link to the clipboard when it is done. If that service still needs a token or API key, enter it first and press **Upload**. You can pick another service and upload again from the same dialog.
+`Ctrl+U` starts an upload to the last successful destination and copies the link to the clipboard when it finishes. Browsing other services leaves that destination unchanged. If the credential store cannot be read, automatic upload pauses. If the service needs a token or API key, enter it and press **Upload**.
 
 **History** in the upload dialog lists the last 50 uploads with their links and delete links, so you can copy or open them later, remove single entries, or clear the list. The history is kept in `upload-history.json` in EShot's app data folder, not in the screenshots folder. Uguu, TmpFiles.org, and temp.sh delete files after their time limit, so older links from those services may no longer work.
 
@@ -219,10 +223,13 @@ Instant capture, capture screen now, capture last region, GIF and video recordin
 | Shortcut | Action |
 | --- | --- |
 | Drag | Select an area |
+| Hold `Ctrl` when starting a region | Copy and close on mouse release for this capture only. Applies to a new free selection, excluding recording and `--save`. |
+| Hold `Space` while dragging | Move the region without resizing it. Release `Space` to keep sizing. A custom shortcut on `Space` takes priority. |
 | Click a window | Select that window (window capture) |
 | Double-click a screen | Capture the complete monitor |
 | `Enter` / `Ctrl+C` | Copy selection |
 | `Ctrl+S` | Save selection |
+| `Ctrl+Shift+S` | Save As (choose a name, folder and PNG, JPEG or BMP) |
 | `Ctrl+P` | Pin selection to the screen |
 | `K` | Lock or unlock the selection (a click outside no longer starts a new one; resizing still works) |
 | Double-click outside | Start over while the selection is locked |
@@ -236,7 +243,7 @@ Instant capture, capture screen now, capture last region, GIF and video recordin
 
 | Action | Result |
 | --- | --- |
-| Drag | Move |
+| Drag | Move (open hand on hover, closed hand while dragging) |
 | Drag a corner / `Shift` + wheel | Resize |
 | Wheel | Change opacity |
 | Double-click / `Esc` | Close |
@@ -268,7 +275,8 @@ Instant capture, capture screen now, capture last region, GIF and video recordin
 | `M` | Pixelate |
 | `N` | Counter |
 | `X` | Eraser |
-| `I` | Eyedropper |
+| `I` | Eyedropper. Click to pick a color or press `Ctrl+C` to copy its HEX value |
+| Mouse wheel inside the selection | Adjust the active drawing tool or selected stroke width (1-20) |
 
 ### Editing
 
@@ -287,6 +295,8 @@ Instant capture, capture screen now, capture last region, GIF and video recordin
 | `Ctrl+B` | Bold text |
 | `Ctrl` `+` / `Ctrl` `-` | Larger / smaller text |
 
+The text tool shows an **Aa** sample until you start typing. Changes to font, size, colour, bold and background (box, plain or outline) appear immediately. EShot remembers the style of the last new label you confirmed, even after a restart. Cancelling an edit or changing an existing label leaves that default intact.
+
 The width and blur sliders in Quick Settings apply to new objects; to change one you already placed, click it first (Ctrl+click while a tool is active). **Fill shapes** fills rectangles and ellipses with their colour.
 
 ## Command line
@@ -294,7 +304,7 @@ The width and blur sliders in Quick Settings apply to new objects; to change one
 | Option | Effect |
 | --- | --- |
 | `--capture` | Start a region capture (in the running instance if there is one) |
-| `--save <path>` | Capture and save the selection to `<path>` |
+| `--save <path>` | Use `<path>` for this capture only. PNG, JPG/JPEG and BMP extensions select the format |
 | `--settings` | Open Settings |
 | `--control` | Open the compact control window (used by the application-menu entry on desktops without a tray) |
 | `--silent` | Start in the background without the first-run wizard (used by autostart) |

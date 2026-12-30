@@ -40,11 +40,14 @@ private:
     QPixmap m_scaledPixmap; // m_pixmap smoothly scaled to the current size
     double m_scale;         // Scale factor (1.0 = original size)
     QPoint m_dragOffset;
-    bool m_dragging;
+    enum class Drag { None, Manual, System };
+    Drag m_drag = Drag::None;
     bool m_hovered;
     double m_opacity;
 
     void updateWindowSize();
+    void updatePointer(const QPoint &pos);
+    void endDrag(const QPoint &pos);
 
     // Logical (device-independent) size of the source image. The pixmap is
     // captured at full physical resolution and tagged with the target screen's

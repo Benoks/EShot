@@ -8,7 +8,6 @@ bool VisualSearchUploadFallbackState::takeNext(VisualSearchUploadProvider *provi
     if (!provider)
         return false;
     static constexpr VisualSearchUploadProvider providers[] = {
-        VisualSearchUploadProvider::Catbox,
         VisualSearchUploadProvider::Uguu,
         VisualSearchUploadProvider::TmpFiles,
     };

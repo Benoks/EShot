@@ -13,7 +13,8 @@
 #include <QGuiApplication>
 #include <QScreen>
 #include <QWindow>
-#include <QFileDialog>
+#include <QMessageBox>
+#include "ScreenshotFile.h"
 #include <QDebug>
 #include "../core/TranslationManager.h"
 #include "CaptureInteractionPolicy.h"
@@ -29,7 +30,6 @@ PinnedWindow::PinnedWindow(const QPixmap &pixmap, const QPoint &screenPos, qreal
     : QWidget(parent, Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint | Qt::Tool)
     , m_pixmap(pixmap)
     , m_scale(1.0)
-    , m_dragging(false)
     , m_hovered(false)
     , m_opacity(1.0)
     , m_resizeHandle(NoHandle)
@@ -37,7 +37,7 @@ PinnedWindow::PinnedWindow(const QPixmap &pixmap, const QPoint &screenPos, qreal
     setAttribute(Qt::WA_DeleteOnClose, true);
     setAttribute(Qt::WA_TranslucentBackground, true);
     setMouseTracking(true);
-    setCursor(Qt::SizeAllCursor);
+    setCursor(Qt::OpenHandCursor);
     setToolTip(TranslationManager::tr("pinnedTip"));
 
     // The pixmap holds the selection at full physical resolution. Tag it with the
@@ -203,6 +203,34 @@ void PinnedWindow::paintEvent(QPaintEvent *event)
     painter.drawPath(borderPath);
 }
 
+void PinnedWindow::updatePointer(const QPoint &pos)
+{
+    Qt::CursorShape shape = Qt::OpenHandCursor;
+    if (m_drag != Drag::None) {
+        shape = Qt::ClosedHandCursor;
+    } else if (m_resizeHandle == NoHandle && m_hovered && closeButtonRect().contains(pos)) {
+        shape = Qt::PointingHandCursor;
+    } else {
+        const ResizeHandle handle = m_resizeHandle != NoHandle ? m_resizeHandle : getResizeHandle(pos);
+        if (handle == TopLeft || handle == BottomRight)
+            shape = Qt::SizeFDiagCursor;
+        else if (handle == TopRight || handle == BottomLeft)
+            shape = Qt::SizeBDiagCursor;
+    }
+    if (cursor().shape() != shape)
+        setCursor(shape);
+}
+
+void PinnedWindow::endDrag(const QPoint &pos)
+{
+    m_drag = Drag::None;
+    if (m_resizeHandle != NoHandle) {
+        m_resizeHandle = NoHandle;
+        update(); // paint the smooth copy for the final size
+    }
+    updatePointer(pos);
+}
+
 void PinnedWindow::mousePressEvent(QMouseEvent *event)
 {
     if (event->button() == Qt::LeftButton) {
@@ -214,6 +242,7 @@ void PinnedWindow::mousePressEvent(QMouseEvent *event)
         ResizeHandle handle = getResizeHandle(event->pos());
         if (handle != NoHandle) {
             m_resizeHandle = handle;
+            updatePointer(event->pos());
             m_resizeStartGlobal = event->globalPosition().toPoint();
             m_resizeStartSize = QSize(width(), height());
             m_resizeStartGeometry = geometry();
@@ -221,18 +250,23 @@ void PinnedWindow::mousePressEvent(QMouseEvent *event)
             return;
         }
 
+        m_dragOffset = event->pos();
+        m_drag = Drag::Manual;
+        updatePointer(event->pos());
         // Native Wayland ignores move(); let the compositor drag the window.
         if (QGuiApplication::platformName().startsWith(QStringLiteral("wayland"))
-            && windowHandle() && windowHandle()->startSystemMove()) {
-            return;
-        }
-        m_dragging = true;
-        m_dragOffset = event->pos();
+            && windowHandle() && windowHandle()->startSystemMove())
+            m_drag = Drag::System;
     }
 }
 
 void PinnedWindow::mouseMoveEvent(QMouseEvent *event)
 {
+    // The compositor may consume the release at the end of a system move.
+    if (!(event->buttons() & Qt::LeftButton)) {
+        endDrag(event->pos());
+        return;
+    }
     if (m_resizeHandle != NoHandle) {
         QPoint current = event->globalPosition().toPoint();
         QPoint delta = current - m_resizeStartGlobal;
@@ -277,35 +311,14 @@ void PinnedWindow::mouseMoveEvent(QMouseEvent *event)
         return;
     }
 
-    if (m_dragging) {
+    if (m_drag == Drag::Manual)
         move(event->globalPosition().toPoint() - m_dragOffset);
-    }
-
-    // Update cursor
-    if (m_hovered) {
-        ResizeHandle handle = getResizeHandle(event->pos());
-        switch (handle) {
-            case TopLeft:
-            case BottomRight:
-                setCursor(Qt::SizeFDiagCursor); break;
-            case TopRight:
-            case BottomLeft:
-                setCursor(Qt::SizeBDiagCursor); break;
-            default:
-                setCursor(Qt::SizeAllCursor); break;
-        }
-    }
 }
 
 void PinnedWindow::mouseReleaseEvent(QMouseEvent *event)
 {
-    if (event->button() == Qt::LeftButton) {
-        m_dragging = false;
-        if (m_resizeHandle != NoHandle) {
-            m_resizeHandle = NoHandle;
-            update(); // paint the smooth copy for the final size
-        }
-    }
+    if (event->button() == Qt::LeftButton)
+        endDrag(event->pos());
 }
 
 void PinnedWindow::mouseDoubleClickEvent(QMouseEvent *event)
@@ -323,8 +336,11 @@ void PinnedWindow::keyPressEvent(QKeyEvent *event)
 
 void PinnedWindow::enterEvent(QEnterEvent *event)
 {
-    Q_UNUSED(event);
     m_hovered = true;
+    if (QGuiApplication::mouseButtons() & Qt::LeftButton)
+        updatePointer(event->position().toPoint());
+    else
+        endDrag(event->position().toPoint());
     update();
 }
 
@@ -332,7 +348,8 @@ void PinnedWindow::leaveEvent(QEvent *event)
 {
     Q_UNUSED(event);
     m_hovered = false;
-    setCursor(Qt::SizeAllCursor);
+    if (m_drag == Drag::None && m_resizeHandle == NoHandle)
+        setCursor(Qt::OpenHandCursor);
     update();
 }
 
@@ -361,16 +378,10 @@ void PinnedWindow::contextMenuEvent(QContextMenuEvent *event)
 
     QAction *saveAction = menu.addAction(TranslationManager::pinnedSave());
     connect(saveAction, &QAction::triggered, [this]() {
-        QString path = QFileDialog::getSaveFileName(this, TranslationManager::pinnedSave(),
-            QString(), "PNG (*.png);;JPEG (*.jpg);;BMP (*.bmp)");
-        if (!path.isEmpty()) {
-            if (path.endsWith(".jpg", Qt::CaseInsensitive))
-                m_pixmap.save(path, "JPEG", 95);
-            else if (path.endsWith(".bmp", Qt::CaseInsensitive))
-                m_pixmap.save(path, "BMP");
-            else
-                m_pixmap.save(path, "PNG");
-        }
+        const QString path = ScreenshotFile::choosePath(this, {}, {}, QStringLiteral("PNG"));
+        if (!path.isEmpty() && !ScreenshotFile::write(m_pixmap, path, QStringLiteral("PNG"), 95))
+            QMessageBox::warning(this, TranslationManager::errTitle(),
+                                 TranslationManager::tr("errSaveFile") + QDir::toNativeSeparators(path));
     });
 
     menu.addSeparator();

@@ -4,7 +4,7 @@
 #include <QKeySequence>
 #include "PlatformHotkey.h"
 
-// Converts the first chord of a Qt key sequence to Win32 MOD_* / VK_* values.
+// Converts a single Qt shortcut to Win32 MOD_* / VK_* values.
 // Returns false for sequences that cannot be used as a global hotkey.
 bool keySequenceToWin32(const QKeySequence &seq, UINT &modifiers, UINT &vkey);
 // Converts Win32 MOD_* / VK_* values back to a Qt key sequence. A zero vkey

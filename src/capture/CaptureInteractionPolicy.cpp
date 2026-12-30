@@ -1,8 +1,51 @@
 #include "CaptureInteractionPolicy.h"
 
+#include <QKeySequence>
+#include <QSettings>
 #include <QLineF>
 
 #include <cmath>
+
+void SelectionDrag::update(QPoint &anchor, QPoint &end, const QPoint &pointer, const QRect &bounds)
+{
+    const QPoint target = pointer + pointerOffset;
+    if (!moving) {
+        end = QPoint(qBound(bounds.left(), target.x(), bounds.right()),
+                     qBound(bounds.top(), target.y(), bounds.bottom()));
+        return;
+    }
+
+    const QRect previous = rectFromCorners(anchor, end);
+    const QRect next = nudgedSelection(previous, SelectionNudgeMode::Move, target - end, bounds);
+    const QPoint delta = next.topLeft() - previous.topLeft();
+    anchor += delta;
+    end += delta;
+    // At a screen edge the pointer can travel farther than the rectangle.
+    // Do not let the next resize or button release jump to that pointer.
+    pointerOffset = end - pointer;
+}
+
+bool spaceMovesSelection(QSettings &settings, Qt::KeyboardModifiers modifiers)
+{
+    // Ctrl may still be held from a quick-copy drag. Leave other combinations
+    // and explicitly assigned Space shortcuts to the existing key handlers.
+    if (modifiers != Qt::NoModifier && modifiers != Qt::ControlModifier)
+        return false;
+    const QKeySequence space(Qt::Key_Space);
+    const QKeySequence pressed(QKeyCombination(modifiers, Qt::Key_Space));
+    settings.beginGroup(QStringLiteral("overlayShortcut"));
+    const auto keys = settings.childKeys();
+    bool available = true;
+    for (const QString &key : keys) {
+        const QKeySequence configured(settings.value(key).toString().trimmed());
+        if (configured == space || configured == pressed) {
+            available = false;
+            break;
+        }
+    }
+    settings.endGroup();
+    return available;
+}
 
 bool shouldReleaseToolForResize(bool handleHit, int currentTool, int noneTool)
 {

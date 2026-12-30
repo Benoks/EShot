@@ -7,10 +7,8 @@
 #include <QNetworkReply>
 #include <QHttpMultiPart>
 #include <QHttpPart>
-#include <QBuffer>
 #include <QFile>
 #include <QFileInfo>
-#include <QDir>
 #include <QDateTime>
 #include <QDebug>
 #include <QPointer>
@@ -18,7 +16,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
-#include <QTemporaryFile>
+#include "TemporaryImage.h"
 #include <QUrl>
 #include <QUrlQuery>
 #include <QCoreApplication>
@@ -198,7 +196,7 @@ public:
         }
 
         QHttpPart filePart;
-        filePart.setHeader(QNetworkRequest::ContentTypeHeader, QVariant(QStringLiteral("image/png")));
+        filePart.setHeader(QNetworkRequest::ContentTypeHeader, QVariant(imageMimeType()));
         filePart.setHeader(QNetworkRequest::ContentDispositionHeader,
                            QVariant(QStringLiteral("form-data; name=\"%1\"; filename=\"%2\"")
                                         .arg(m_fileField, sanitizedFileName(imagePath()))));
@@ -312,7 +310,7 @@ public:
         m_multipart = new QHttpMultiPart(QHttpMultiPart::FormDataType);
 
         QHttpPart filePart;
-        filePart.setHeader(QNetworkRequest::ContentTypeHeader, QVariant(QStringLiteral("image/png")));
+        filePart.setHeader(QNetworkRequest::ContentTypeHeader, QVariant(imageMimeType()));
         filePart.setHeader(QNetworkRequest::ContentDispositionHeader,
                            QVariant(QStringLiteral("form-data; name=\"%1\"; filename=\"%2\"")
                                         .arg(m_fileField, sanitizedFileName(imagePath()))));
@@ -448,14 +446,7 @@ public:
         , m_url(url)
         , m_settingsKey(settingsKey)
     {
-        m_apiKey = SecureCredentialStore::read(m_settingsKey).trimmed();
-        if (m_apiKey.isEmpty()) {
-            QSettings s("EShot", "EShot");
-            m_apiKey = SecureCredentialStore::migrateLegacyToken(
-                s, m_settingsKey, [](const QString &key, const QString &token) {
-                    return token.isEmpty() || SecureCredentialStore::write(key, token);
-                }).trimmed();
-        }
+        m_apiKey = loadCredential(m_settingsKey);
     }
 
     ~CheveretoUploader() override { cancel(); }
@@ -502,7 +493,7 @@ public:
         m_multipart->append(formatPart);
 
         QHttpPart filePart;
-        filePart.setHeader(QNetworkRequest::ContentTypeHeader, QVariant(QStringLiteral("image/png")));
+        filePart.setHeader(QNetworkRequest::ContentTypeHeader, QVariant(imageMimeType()));
         filePart.setHeader(QNetworkRequest::ContentDispositionHeader,
                            QVariant(QStringLiteral("form-data; name=\"source\"; filename=\"%1\"")
                                         .arg(sanitizedFileName(imagePath()))));
@@ -596,16 +587,7 @@ public:
     explicit YandexDiskUploader(QObject *parent = nullptr)
         : ImageUploader(parent)
     {
-        m_token = normalizeOAuthTokenInput(
-            SecureCredentialStore::read(QStringLiteral("yandexDiskToken")));
-        if (m_token.isEmpty()) {
-            QSettings settings("EShot", "EShot");
-            m_token = normalizeOAuthTokenInput(SecureCredentialStore::migrateLegacyToken(
-                settings, QStringLiteral("yandexDiskToken"), [](const QString &key, const QString &token) {
-                    const QString normalized = normalizeOAuthTokenInput(token);
-                    return normalized.isEmpty() || SecureCredentialStore::write(key, normalized);
-                }));
-        }
+        m_token = loadCredential(QStringLiteral("yandexDiskToken"), normalizeOAuthTokenInput);
     }
 
     ~YandexDiskUploader() override { cancel(); }
@@ -827,16 +809,7 @@ public:
     explicit GoogleDriveUploader(QObject *parent = nullptr)
         : ImageUploader(parent)
     {
-        m_token = normalizeOAuthTokenInput(
-            SecureCredentialStore::read(QStringLiteral("googleDriveToken")));
-        if (m_token.isEmpty()) {
-            QSettings settings("EShot", "EShot");
-            m_token = normalizeOAuthTokenInput(SecureCredentialStore::migrateLegacyToken(
-                settings, QStringLiteral("googleDriveToken"), [](const QString &key, const QString &token) {
-                    const QString normalized = normalizeOAuthTokenInput(token);
-                    return normalized.isEmpty() || SecureCredentialStore::write(key, normalized);
-                }));
-        }
+        m_token = loadCredential(QStringLiteral("googleDriveToken"), normalizeOAuthTokenInput);
     }
 
     ~GoogleDriveUploader() override { cancel(); }
@@ -1029,82 +1002,67 @@ ImageUploader::ImageUploader(QObject *parent) : QObject(parent)
     m_nam = new QNetworkAccessManager(this);
 }
 
-ImageUploader::~ImageUploader()
+ImageUploader::~ImageUploader() = default;
+
+QString ImageUploader::loadCredential(const QString &key, QString (*normalize)(const QString &))
 {
-    cleanupTempFile();
+    const auto result = SecureCredentialStore::read(key);
+    m_authReadFailed = result.status == SecureCredentialStore::ReadStatus::Error;
+    // A locked or unavailable keyring must never trigger migration or an
+    // automatic anonymous upload in place of a saved account.
+    if (m_authReadFailed)
+        return {};
+
+    const auto clean = [normalize](const QString &value) {
+        return normalize ? normalize(value) : value.trimmed();
+    };
+    if (result.status == SecureCredentialStore::ReadStatus::Found)
+        return clean(result.value);
+
+    QSettings settings("EShot", "EShot");
+    return clean(SecureCredentialStore::migrateLegacyToken(
+        settings, key, [clean](const QString &name, const QString &value) {
+            const QString token = clean(value);
+            return !token.isEmpty() && SecureCredentialStore::write(name, token);
+        }));
 }
 
-void ImageUploader::setImage(const QPixmap &pixmap)
+bool ImageUploader::setImage(const QPixmap &pixmap)
 {
-    cleanupTempFile();
-    if (pixmap.isNull()) return;
-
-    QByteArray bytes;
-    QBuffer buf(&bytes);
-    buf.open(QIODevice::WriteOnly);
-    if (!pixmap.save(&buf, "PNG")) {
-        qWarning() << "ImageUploader: cannot encode pixmap to PNG";
-        return;
-    }
-
-    QTemporaryFile tempFile(QDir::temp().filePath(
-        QStringLiteral("eshot_upload_XXXXXX.png")));
-    tempFile.setAutoRemove(false);
-    if (tempFile.open()) {
-        tempFile.write(bytes);
-        tempFile.close();
-        m_imagePath = tempFile.fileName();
-        m_ownsTempFile = true;
-    } else {
-        qWarning() << "ImageUploader: cannot write temp file:" << tempFile.fileName();
-        m_imagePath.clear();
-        m_ownsTempFile = false;
-    }
-}
-
-void ImageUploader::setImagePath(const QString &path)
-{
-    cleanupTempFile();
-    m_imagePath = path;
-    m_ownsTempFile = false;
+    m_image = saveTemporaryImage(pixmap, QStringLiteral("eshot_upload_XXXXXX.png"), "PNG");
+    return !m_image.isNull();
 }
 
 bool ImageUploader::hasImage() const
 {
-    return !m_imagePath.isEmpty() && QFile::exists(m_imagePath);
+    return m_image && m_image->exists();
+}
+
+QString ImageUploader::imageMimeType() const
+{
+    return imagePath().endsWith(QStringLiteral(".jpg"), Qt::CaseInsensitive)
+        ? QStringLiteral("image/jpeg") : QStringLiteral("image/png");
 }
 
 void ImageUploader::finishWithError(const QString &reason)
 {
-    cleanupTempFile();
+    m_image.reset();
     emit failed(reason);
 }
 
 void ImageUploader::finishWithSuccess(const QString &url, const QString &deleteUrl)
 {
-    cleanupTempFile();
+    m_image.reset();
     emit succeeded(url, deleteUrl);
 }
 
 QFile *ImageUploader::newImageFile(QObject *parent) const
 {
-    auto *file = new QFile(m_imagePath, parent);
-    // A cancelled upload deletes this file object later, and Windows cannot
-    // remove the temp PNG while it is open: remove it once it is closed too.
-    if (m_ownsTempFile) {
-        const QString path = m_imagePath;
-        QObject::connect(file, &QObject::destroyed, [path]() { QFile::remove(path); });
-    }
+    auto *file = new QFile(imagePath(), parent);
+    // The multipart object can outlive cancel(). Keep the temporary file
+    // until the last reader closes it, especially on Windows.
+    QObject::connect(file, &QObject::destroyed, [image = m_image]() { Q_UNUSED(image); });
     return file;
-}
-
-void ImageUploader::cleanupTempFile()
-{
-    if (m_ownsTempFile && !m_imagePath.isEmpty() && QFile::exists(m_imagePath)) {
-        QFile::remove(m_imagePath);
-    }
-    m_imagePath.clear();
-    m_ownsTempFile = false;
 }
 
 ImageUploader *ImageUploader::create(Provider p, QObject *parent)

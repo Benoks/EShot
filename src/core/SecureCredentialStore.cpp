@@ -35,19 +35,19 @@ QByteArray utf8(const QString &value)
 
 namespace SecureCredentialStore {
 
-QString read(const QString &key)
+ReadResult read(const QString &key)
 {
 #ifdef Q_OS_WIN
     PCREDENTIALW credential = nullptr;
     const QString target = targetName(key);
     if (!CredReadW(reinterpret_cast<LPCWSTR>(target.utf16()), CRED_TYPE_GENERIC, 0, &credential))
-        return QString();
+        return {GetLastError() == ERROR_NOT_FOUND ? ReadStatus::Missing : ReadStatus::Error, {}};
 
     const QString secret = QString::fromUtf8(
         reinterpret_cast<const char *>(credential->CredentialBlob),
         static_cast<qsizetype>(credential->CredentialBlobSize));
     CredFree(credential);
-    return secret;
+    return {ReadStatus::Found, secret};
 #elif defined(Q_OS_UNIX)
     const QByteArray attribute = utf8(key);
     GError *error = nullptr;
@@ -55,14 +55,16 @@ QString read(const QString &key)
         &kOAuthTokenSchema, nullptr, &error, "credential", attribute.constData(), nullptr);
     if (error) {
         g_error_free(error);
-        return QString();
+        return {ReadStatus::Error, {}};
     }
-    const QString secret = storedSecret ? QString::fromUtf8(storedSecret) : QString();
+    if (!storedSecret)
+        return {ReadStatus::Missing, {}};
+    const QString secret = QString::fromUtf8(storedSecret);
     secret_password_free(storedSecret);
-    return secret;
+    return {ReadStatus::Found, secret};
 #else
     Q_UNUSED(key)
-    return QString();
+    return {ReadStatus::Error, {}};
 #endif
 }
 

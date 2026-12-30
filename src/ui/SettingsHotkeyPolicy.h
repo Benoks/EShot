@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QHash>
+#include <QKeySequence>
 #include <QList>
 #include <QtGlobal>
 
@@ -21,6 +22,11 @@ bool settingsHotkeyChanged(const SettingsHotkeyDefinition &proposed,
 // id of the first other entry with that key. Disabled keys (virtualKey 0)
 // never conflict.
 QHash<int, int> settingsHotkeyConflicts(const QList<SettingsHotkeyEntry> &entries);
+
+// Overlay shortcuts are disabled or a single Qt key combination. The result
+// maps duplicate action indices to another action with the same binding.
+bool validOverlayShortcut(const QKeySequence &seq);
+QHash<int, int> overlayShortcutConflicts(const QList<QKeySequence> &shortcuts);
 
 enum class RecordingHotkeyAction {
     Pause,

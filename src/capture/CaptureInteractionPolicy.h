@@ -6,6 +6,20 @@
 #include <QString>
 #include <QList>
 
+class QSettings;
+
+// One left-button drag. Keep the original corner order when moving so
+// releasing Space resumes sizing from the same corner, in any direction.
+struct SelectionDrag {
+    bool copyOnRelease = false;
+    bool moving = false;
+    QPoint pointerOffset;
+
+    void update(QPoint &anchor, QPoint &end, const QPoint &pointer, const QRect &bounds);
+};
+
+bool spaceMovesSelection(QSettings &settings, Qt::KeyboardModifiers modifiers);
+
 enum class SelectionResizeHandle {
     None,
     TopLeft,

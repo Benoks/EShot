@@ -18,6 +18,7 @@
 #include <QScreen>
 #include <QDateTime>
 #include <QDebug>
+#include <QTemporaryFile>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -29,6 +30,7 @@
 #include <QRegularExpression>
 #include <QStringList>
 #include <QVector>
+#include <QtEndian>
 
 #include <utility>
 
@@ -112,6 +114,24 @@ bool renameRecordingFile(const QString &from, const QString &to)
         return false;
     syncHiddenAttribute(to);
     return true;
+}
+
+// The WASAPI writer reserves the same space for RIFF and RF64 (see
+// wavFileHeader). A header alone is not a recording. Check the actual file
+// length: if the disk filled, the final size fields may not have been written.
+bool hasSystemAudioSamples(const QString &path)
+{
+    if (path.isEmpty() || !QFileInfo::exists(path))
+        return false;
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return true; // A temporarily locked recording may still be recoverable.
+    const QByteArray header = file.read(56);
+    if (header.size() != 56 || (!header.startsWith("RIFF") && !header.startsWith("RF64"))
+        || header.mid(8, 4) != "WAVE" || header.mid(48, 4) != "fmt ")
+        return false;
+    const qint64 formatSize = qFromLittleEndian<quint32>(header.constData() + 52);
+    return file.size() > wavHeaderSize({}) + formatSize + formatSize % 2;
 }
 
 #ifdef Q_OS_WIN
@@ -463,21 +483,17 @@ void recordWasapiLoopback(const QString &path, std::atomic_bool *stopFlag,
 VideoRecorder::VideoRecorder(QObject *parent)
     : QObject(parent)
 {
+    const auto releaseResources = [this]() {
+        if (!isRecording()) {
+            discardPreparedSource();
+            m_workspace.close();
+        }
+    };
+    connect(this, &VideoRecorder::recordingStopped, this, releaseResources);
+    connect(this, &VideoRecorder::recordingFailed, this, releaseResources);
+    connect(this, &VideoRecorder::recordingCanceled, this, releaseResources);
 #ifdef Q_OS_WIN
-    // Fill the DirectShow device cache in the background so start() does not
-    // have to wait for the enumeration, but only when a recording will need
-    // a dshow input; the capture backend probe always runs (it is cached).
-    const QString ffmpeg = ffmpegPath();
-    {
-        QSettings settings(QStringLiteral("EShot"), QStringLiteral("EShot"));
-        const QString desktopDevice = settings.value(QStringLiteral("videoDesktopAudioDevice")).toString().trimmed();
-        const bool desktopDshow = loadRecordingAudioEnabled(settings, RecordingAudioSource::Desktop)
-            && !desktopDevice.isEmpty() && desktopDevice != QStringLiteral("__wasapi__")
-            && desktopDevice != QStringLiteral("virtual-audio-capturer");
-        if (desktopDshow || loadRecordingAudioEnabled(settings, RecordingAudioSource::Microphone))
-            refreshDshowAudioDevices(ffmpeg, true);
-    }
-    requestWindowsCaptureProbe(ffmpeg);
+    requestWindowsCaptureProbe(ffmpegPath());
 #endif
 #if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS)
     // Find working hardware encoders while the user picks the source; the
@@ -588,31 +604,43 @@ void VideoRecorder::start(const QRect &captureRect, int fps, int maxSeconds, int
     m_microphoneEnabled = microphoneEnabled;
     m_microphoneVolume = qBound(0, microphoneVolume, 100);
     m_microphoneDevice = microphoneDevice.trimmed();
+    m_desktopDshowInput.clear();
+    m_microphoneDshowInput.clear();
+    const bool wantMicrophone = shouldDiscoverAudioDevices(
+        m_microphoneEnabled && m_microphoneVolume > 0, m_microphoneDevice);
 #ifdef Q_OS_WIN
-    resolveWindowsAudioInputs();
+    const bool wantDesktopDshow = m_desktopAudioEnabled && m_desktopVolume > 0 && !m_systemAudioLoopback;
 #else
-    {
-        // Both "default" and an explicitly picked microphone are checked: a
-        // named source that is gone (unplugged USB headset) would make
-        // pulsesrc fail the whole recording, so it is left out with a
-        // warning instead. Without pactl the device is used unverified.
-        bool discoveryOk = false;
-        const QList<QPair<QString, QString>> microphones =
-            shouldDiscoverAudioDevices(m_microphoneEnabled, m_microphoneDevice)
-            ? discoverLinuxMicrophoneDevices(&discoveryOk) : QList<QPair<QString, QString>>();
-        const LinuxMicrophoneResolution resolved = resolveLinuxMicrophoneDevice(
-            m_microphoneDevice, microphones, discoveryOk);
-        m_microphoneDevice = resolved.device;
-        if (m_microphoneEnabled && resolved.missing) {
-            m_microphoneEnabled = false;
-            if (m_microphoneVolume > 0) {
-                m_warnings << TranslationManager::tr("recWarnMicMissing");
-                qWarning() << "VideoRecorder: microphone" << microphoneDevice
-                           << "is not available; recording without it";
-            }
-        }
-    }
+    const bool wantDesktopDshow = false;
 #endif
+    if (!wantMicrophone && !wantDesktopDshow) {
+        startCapture(outputPath);
+        return;
+    }
+
+    // Do not touch output files until the asynchronous check succeeds or
+    // falls back. A canceled scan may finish after another start().
+    const bool needDefaultCapture = wantMicrophone && (m_microphoneDevice.isEmpty()
+        || m_microphoneDevice.compare(QStringLiteral("default"), Qt::CaseInsensitive) == 0);
+    m_checkingAudio = true;
+    const int generation = ++m_startGeneration;
+    const auto checked = [this, generation, outputPath](const RecordingAudioDevices &devices) {
+        if (!m_checkingAudio || generation != m_startGeneration)
+            return;
+        m_checkingAudio = false;
+        resolveAudioInputs(devices);
+        startCapture(outputPath);
+    };
+#ifdef Q_OS_WIN
+    // Keep the previous cold-cache deadline without blocking the GUI. A
+    // slower enumeration can still populate the cache for the next recording.
+    QTimer::singleShot(2500, this, [checked]() { checked({}); });
+#endif
+    requestRecordingAudioDevices(m_ffmpegPath, needDefaultCapture, this, checked);
+}
+
+void VideoRecorder::startCapture(const QString &outputPath)
+{
     m_lastElapsedSeconds = -1;
     m_outputPath = outputPath.trimmed().isEmpty() ? makeDefaultOutputPath() : outputPath;
     clearStartupState();
@@ -637,14 +665,15 @@ void VideoRecorder::start(const QRect &captureRect, int fps, int maxSeconds, int
     m_segmentPath.clear();
     m_concatListPath.clear();
     m_segmentCount = 0;
-    m_segmentDirectory = dir.absolutePath();
+    if (!m_workspace.create(m_outputPath)) {
+        emit recordingFailed(QStringLiteral("cannot create temporary recording directory"));
+        return;
+    }
     m_segmentStamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_hhmmss_zzz"));
-    // `.eshot_*` intermediates a crashed recording left behind (all platforms).
-    sweepStaleRecordingIntermediates(m_segmentDirectory, QDateTime::currentDateTime());
 
 #if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS)
     if (LinuxPortalScreenCast::isWaylandSession()) {
-        startWaylandPortalRecording(captureRect);
+        startWaylandPortalRecording(m_captureRect);
         return;
     }
 #endif
@@ -658,8 +687,8 @@ void VideoRecorder::start(const QRect &captureRect, int fps, int maxSeconds, int
 #endif
 
     if (m_systemAudioLoopback) {
-        m_videoOnlyPath = dir.filePath(QStringLiteral(".eshot_video_%1.mp4").arg(m_segmentStamp));
-        m_audioPath = dir.filePath(QStringLiteral(".eshot_audio_%1.wav").arg(m_segmentStamp));
+        m_videoOnlyPath = QDir(m_workspace.path()).filePath(QStringLiteral(".eshot_video_%1.mp4").arg(m_segmentStamp));
+        m_audioPath = QDir(m_workspace.path()).filePath(QStringLiteral(".eshot_audio_%1.wav").arg(m_segmentStamp));
     }
 
     QString error;
@@ -706,25 +735,12 @@ void VideoRecorder::clearStartupState()
     m_audioStartEpochMs.store(-1);
 }
 
-void VideoRecorder::resolveWindowsAudioInputs()
+void VideoRecorder::resolveAudioInputs(const RecordingAudioDevices &result)
 {
 #ifdef Q_OS_WIN
-    m_desktopDshowInput.clear();
-    m_microphoneDshowInput.clear();
-    const bool wantMicrophone = m_microphoneEnabled && m_microphoneVolume > 0;
-    const bool wantDesktopDshow = m_desktopAudioEnabled && m_desktopVolume > 0 && !m_systemAudioLoopback;
-    if (!wantMicrophone && !wantDesktopDshow)
-        return;
-
-    // Normally warm (filled in the background); only a cold cache waits, and
-    // only briefly. A device that cannot be resolved is left out with a
-    // warning: a wrong dshow name would make FFmpeg fail the whole recording.
-    const QList<DshowAudioDevice> devices = cachedDshowAudioDevices(m_ffmpegPath, 2500);
-    if (wantMicrophone) {
-        const bool useDefault = m_microphoneDevice.isEmpty()
-            || m_microphoneDevice.compare(QStringLiteral("default"), Qt::CaseInsensitive) == 0;
-        const int index = resolveDshowAudioDevice(
-            devices, m_microphoneDevice, useDefault ? windowsDefaultCaptureDeviceName() : QString());
+    const auto &devices = result.dshow;
+    if (m_microphoneEnabled && m_microphoneVolume > 0) {
+        const int index = resolveDshowAudioDevice(devices, m_microphoneDevice, result.defaultCaptureName);
         if (index >= 0) {
             m_microphoneDshowInput = dshowAudioInputName(devices.at(index));
         } else {
@@ -734,7 +750,7 @@ void VideoRecorder::resolveWindowsAudioInputs()
                        << "is not a DirectShow device; recording without it";
         }
     }
-    if (wantDesktopDshow) {
+    if (m_desktopAudioEnabled && m_desktopVolume > 0 && !m_systemAudioLoopback) {
         const int index = resolveDshowAudioDevice(devices, m_desktopAudioDevice);
         if (index >= 0) {
             m_desktopDshowInput = dshowAudioInputName(devices.at(index));
@@ -744,6 +760,18 @@ void VideoRecorder::resolveWindowsAudioInputs()
             qWarning() << "VideoRecorder: desktop audio source" << m_desktopAudioDevice
                        << "is not a DirectShow device; recording without it";
         }
+    }
+#else
+    // A missing named source makes pulsesrc fail. If pactl itself failed,
+    // try the configured device unverified as before.
+    const LinuxMicrophoneResolution resolved = resolveLinuxMicrophoneDevice(
+        m_microphoneDevice, result.microphones, result.discoveryOk);
+    m_microphoneDevice = resolved.device;
+    if (resolved.missing) {
+        m_microphoneEnabled = false;
+        m_warnings << TranslationManager::tr("recWarnMicMissing");
+        qWarning() << "VideoRecorder: microphone" << m_microphoneDevice
+                   << "is not available; recording without it";
     }
 #endif
 }
@@ -1136,6 +1164,10 @@ void VideoRecorder::requestEncoderStop()
 
 void VideoRecorder::stop()
 {
+    if (m_checkingAudio) {
+        cancel();
+        return;
+    }
     // Stop only once: the countdown keeps firing at 0 and users may press Stop
     // repeatedly.
     if (m_starting) {
@@ -1167,6 +1199,12 @@ void VideoRecorder::stop()
 
 void VideoRecorder::cancel()
 {
+    if (m_checkingAudio) {
+        m_checkingAudio = false;
+        ++m_startGeneration;
+        emit recordingCanceled();
+        return;
+    }
     if (!m_recording && !m_starting && !isFinalizing())
         return;
     if (isFinalizing()) {
@@ -1236,7 +1274,7 @@ void VideoRecorder::resume()
 bool VideoRecorder::startNextSegment(QString *error)
 {
     // Portal (GStreamer) recordings resume through resumePortalRecording().
-    const QString path = recordingSegmentPath(m_segmentDirectory, m_segmentStamp, m_segmentCount);
+    const QString path = recordingSegmentPath(m_workspace.path(), m_segmentStamp, m_segmentCount);
     return startFfmpegSegment(path, error);
 }
 
@@ -1270,8 +1308,7 @@ void VideoRecorder::onProcessFinished(int exitCode, QProcess::ExitStatus status)
     const QString segment = m_segmentPath;
     m_process->deleteLater();
     m_process = nullptr;
-    m_segmentPath.clear();
-
+    // Keep the active segment until cancellation has removed it.
     if (m_canceling) {
         stopSystemAudioCapture();
         removeRecordingFiles();
@@ -1280,6 +1317,7 @@ void VideoRecorder::onProcessFinished(int exitCode, QProcess::ExitStatus status)
         return;
     }
 
+    m_segmentPath.clear();
     if (m_starting) {
         if (m_stopAfterStart) {
             // Stop was pressed before capture started; whatever FFmpeg did
@@ -1383,7 +1421,7 @@ bool VideoRecorder::startSegmentConcat()
     // The first segment is written straight to the target; move it aside so
     // all inputs share the segment naming and the target can be rewritten.
     if (m_segmentPaths.first() == target) {
-        const QString firstSegment = recordingSegmentPath(m_segmentDirectory, m_segmentStamp, 0);
+        const QString firstSegment = recordingSegmentPath(m_workspace.path(), m_segmentStamp, 0);
         QFile::remove(firstSegment);
         if (!renameRecordingFile(target, firstSegment))
             return false;
@@ -1398,16 +1436,13 @@ bool VideoRecorder::startSegmentConcat()
     const QString concatFfmpeg = m_usesGStreamer ? ffmpegPath() : m_ffmpegPath;
     if (m_usesGStreamer && !joinPortalSegmentsWithFfmpeg(!concatFfmpeg.isEmpty())) {
         program = m_gstPath;
-        args = gstConcatArguments(recordingSegmentPattern(m_segmentDirectory, m_segmentStamp),
+        args = gstConcatArguments(recordingSegmentPattern(m_workspace.path(), m_segmentStamp),
                                   target, m_gstHasAudio);
     } else {
-        m_concatListPath = QDir(m_segmentDirectory).filePath(
+        m_concatListPath = QDir(m_workspace.path()).filePath(
             QStringLiteral(".eshot_segments_%1.txt").arg(m_segmentStamp));
-        QFile list(m_concatListPath);
-        if (!list.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        if (!writeFfmpegConcatList(m_concatListPath, m_segmentPaths))
             return false;
-        list.write(ffmpegConcatList(m_segmentPaths));
-        list.close();
         syncHiddenAttribute(m_concatListPath);
         program = concatFfmpeg;
         args = ffmpegConcatArguments(m_concatListPath, target);
@@ -1497,8 +1532,6 @@ void VideoRecorder::keepSegmentsAfterFailedConcat(const QString &reason)
         QFile::remove(m_concatListPath);
         m_concatListPath.clear();
     }
-    if (!m_audioPath.isEmpty())
-        QFile::remove(m_audioPath);
     QStringList kept;
     int partNumber = 1;
     for (const QString &segment : std::as_const(m_segmentPaths)) {
@@ -1509,8 +1542,12 @@ void VideoRecorder::keepSegmentsAfterFailedConcat(const QString &reason)
             kept << QDir::toNativeSeparators(segment);
     }
     m_segmentPaths.clear();
-    emit recordingFailed(TranslationManager::tr("recPartsNotJoined").arg(reason) + QStringLiteral("\n")
-                         + TranslationManager::tr("recVideoKeptAt").arg(kept.join(QStringLiteral(", "))));
+    QStringList details = {TranslationManager::tr("recPartsNotJoined").arg(reason),
+                           TranslationManager::tr("recVideoKeptAt").arg(kept.join(QStringLiteral(", ")))};
+    const QString audio = keepSystemAudio();
+    if (!audio.isEmpty())
+        details << audio;
+    emit recordingFailed(details.join(QLatin1Char('\n')));
 }
 
 void VideoRecorder::cleanupConcatProcess()
@@ -1534,12 +1571,7 @@ void VideoRecorder::finishVideo()
 {
     const QString output = m_outputPath;
     if (m_systemAudioLoopback) {
-        if (!QFileInfo::exists(m_videoOnlyPath)) {
-            QFile::remove(m_audioPath);
-            emit recordingFailed(QStringLiteral("failed to mux system audio"));
-            return;
-        }
-        if (!QFileInfo::exists(m_audioPath) || QFileInfo(m_audioPath).size() < 128) {
+        if (!QFileInfo::exists(m_videoOnlyPath) || !hasSystemAudioSamples(m_audioPath)) {
             useVideoWithoutSystemAudio(TranslationManager::tr("recWarnSystemAudioCapture"));
             return;
         }
@@ -1552,16 +1584,43 @@ void VideoRecorder::finishVideo()
     emit recordingStopped(output);
 }
 
+QString VideoRecorder::keepSystemAudio()
+{
+    const QString source = std::exchange(m_audioPath, {});
+    if (source.isEmpty())
+        return {};
+    if (!hasSystemAudioSamples(source)) {
+        QFile::remove(source);
+        return {};
+    }
+    const QFileInfo output(m_outputPath);
+    const QString target = uniqueRecordingOutputPath(
+        output.dir().filePath(output.completeBaseName() + QStringLiteral(".wav")),
+        [](const QString &path) { return QFileInfo::exists(path); });
+    // On rename failure the workspace keeps the original file.
+    const QString kept = renameRecordingFile(source, target) ? target : source;
+    qWarning() << "VideoRecorder: kept system audio at" << kept;
+    return TranslationManager::tr("recAudioKeptAt").arg(QDir::toNativeSeparators(kept));
+}
+
 void VideoRecorder::useVideoWithoutSystemAudio(const QString &warning)
 {
-    QFile::remove(m_outputPath);
-    const bool fallbackOk = renameRecordingFile(m_videoOnlyPath, m_outputPath);
-    QFile::remove(m_audioPath);
-    if (!fallbackOk) {
-        emit recordingFailed(QStringLiteral("failed to mux system audio"));
+    const QString audio = keepSystemAudio();
+    const bool hasVideo = QFileInfo::exists(m_videoOnlyPath);
+    if (hasVideo)
+        QFile::remove(m_outputPath);
+    if (!hasVideo || !renameRecordingFile(m_videoOnlyPath, m_outputPath)) {
+        QStringList details = {QStringLiteral("failed to mux system audio")};
+        if (hasVideo)
+            details << TranslationManager::tr("recVideoKeptAt").arg(QDir::toNativeSeparators(m_videoOnlyPath));
+        if (!audio.isEmpty())
+            details << audio;
+        emit recordingFailed(details.join(QLatin1Char('\n')));
         return;
     }
     m_warnings << warning;
+    if (!audio.isEmpty())
+        m_warnings << audio;
     qWarning() << "VideoRecorder:" << warning;
     emit recordingStopped(m_outputPath);
 }
@@ -1586,9 +1645,13 @@ void VideoRecorder::removeRecordingFiles()
     // the audio thread has been joined.
     QStringList paths = {m_outputPath, m_videoOnlyPath, m_audioPath, m_segmentPath, m_concatListPath};
     paths << m_segmentPaths;
+    paths.removeDuplicates();
     for (const QString &path : std::as_const(paths)) {
-        if (!path.isEmpty())
-            QFile::remove(path);
+        if (path.isEmpty())
+            continue;
+        QFile file(path);
+        if (file.exists() && !file.remove())
+            qWarning() << "VideoRecorder: could not remove" << path << file.errorString();
     }
     m_segmentPaths.clear();
     m_segmentPath.clear();
@@ -1696,9 +1759,11 @@ void VideoRecorder::cleanupMuxProcess()
 
 bool VideoRecorder::prepareSource(const QRect &captureRect, const QRect &displayRect)
 {
+    if (isRecording())
+        return true;
     discardPreparedSource();
 #if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS)
-    if (isRecording() || !LinuxPortalScreenCast::isWaylandSession())
+    if (!LinuxPortalScreenCast::isWaylandSession())
         return true;
     // Audio settings are only known in start(); check the video elements
     // here so a missing encoder is reported before the picker opens.
@@ -1989,7 +2054,6 @@ void VideoRecorder::handleGstSegmentEnded(int exitCode, QProcess::ExitStatus sta
     disconnect(process, nullptr, this, nullptr);
     process->deleteLater();
     m_process = nullptr;
-    m_segmentPath.clear();
     m_segmentRemoteFd.reset();
     m_segmentRunClock.invalidate();
     m_processLog.clear();
@@ -1997,13 +2061,13 @@ void VideoRecorder::handleGstSegmentEnded(int exitCode, QProcess::ExitStatus sta
 
     if (m_canceling) {
         stopSystemAudioCapture();
-        QFile::remove(segment);
         removeRecordingFiles();
         cleanupProcess();
         emit recordingCanceled();
         return;
     }
 
+    m_segmentPath.clear();
     const bool firstSegment = m_gstStarting;
     const bool resumeSegment = m_resuming;
     const bool expectedStop = m_stopping || (m_paused && !resumeSegment)
@@ -2118,7 +2182,7 @@ void VideoRecorder::resumePortalRecording()
     // The pause ends when the new segment runs (see onGstSegmentPlaying()),
     // so the elapsed time matches the saved video.
     const int generation = m_startGeneration;
-    const QString path = recordingSegmentPath(m_segmentDirectory, m_segmentStamp, m_segmentCount);
+    const QString path = recordingSegmentPath(m_workspace.path(), m_segmentStamp, m_segmentCount);
     LinuxPortalScreenCast::openPipeWireRemoteAsync(
         m_portalSessionHandle, this, [this, generation, path](QSharedPointer<int> fd) {
         if (generation != m_startGeneration || !m_resuming || m_stopping || !m_recording)
@@ -2228,12 +2292,7 @@ QString VideoRecorder::makeDefaultOutputPath() const
     const auto fileExists = [](const QString &path) { return QFileInfo::exists(path); };
     QSettings s("EShot", "EShot");
     QStringList candidates;
-    QString configuredDir = s.contains("videoSavePath")
-        ? s.value("videoSavePath").toString().trimmed()
-        : ComponentPaths::defaultVideoDirectory();
-    if (configuredDir.isEmpty())
-        configuredDir = s.value("savePath").toString().trimmed();
-    candidates << (configuredDir.isEmpty() ? ComponentPaths::defaultSaveDirectory() : configuredDir)
+    candidates << ComponentPaths::outputDirectory(s, ComponentPaths::Output::Video)
                << QStandardPaths::writableLocation(QStandardPaths::MoviesLocation)
                << QStandardPaths::writableLocation(QStandardPaths::PicturesLocation)
                << QStandardPaths::writableLocation(QStandardPaths::TempLocation)
@@ -2248,12 +2307,9 @@ QString VideoRecorder::makeDefaultOutputPath() const
         QDir dir(candidate);
         if (!dir.exists() && !dir.mkpath(QStringLiteral(".")))
             continue;
-        const QString probePath = dir.filePath(QStringLiteral(".eshot_write_test.tmp"));
-        QFile probe(probePath);
-        if (!probe.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        QTemporaryFile probe(dir.filePath(QStringLiteral(".eshot_write_XXXXXX")));
+        if (!probe.open())
             continue;
-        probe.close();
-        QFile::remove(probePath);
         return uniqueRecordingOutputPath(dir.filePath(fileName), fileExists);
     }
     return uniqueRecordingOutputPath(QDir(QDir::tempPath()).filePath(fileName), fileExists);

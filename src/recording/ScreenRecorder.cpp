@@ -18,6 +18,7 @@
 #include <QPixmap>
 #include <QPainter>
 #include <QDateTime>
+#include <QTemporaryFile>
 #include <QDir>
 #include <QSettings>
 #include <QStandardPaths>
@@ -65,6 +66,15 @@ bool configurePipeWireRemote(QProcess *process, int fd)
 
 ScreenRecorder::ScreenRecorder(QObject *parent) : QObject(parent)
 {
+    const auto releaseResources = [this]() {
+        if (!isRecording()) {
+            discardPreparedSource();
+            m_workspace.close();
+        }
+    };
+    connect(this, &ScreenRecorder::recordingStopped, this, releaseResources);
+    connect(this, &ScreenRecorder::recordingFailed, this, releaseResources);
+    connect(this, &ScreenRecorder::recordingCanceled, this, releaseResources);
     m_monotonicClock.start();
 #ifdef Q_OS_WIN
     requestWindowsCaptureProbe(ffmpegPath());
@@ -127,6 +137,7 @@ void ScreenRecorder::start(const QRect &captureRect, int fps, int maxSeconds, in
     m_fps = fps;
     m_maxSeconds = maxSeconds;
     m_frameCount = 0;
+    m_warnings.clear();
     m_lastFrameMs = -1;
     m_outputPath = outputPath;
     m_loopCount = loopCount;
@@ -212,16 +223,7 @@ QString ScreenRecorder::makeDefaultOutputPath() const
 {
     QSettings s("EShot", "EShot");
     QStringList candidates;
-    QString configuredDir = s.contains("gifSavePath")
-        ? s.value("gifSavePath").toString().trimmed()
-        : QDir(ComponentPaths::defaultSaveDirectory()).filePath(QStringLiteral("GIFs"));
-    if (configuredDir.isEmpty())
-        configuredDir = s.value("savePath").toString().trimmed();
-    if (!configuredDir.isEmpty()) {
-        candidates << configuredDir;
-    } else {
-        candidates << ComponentPaths::defaultSaveDirectory();
-    }
+    candidates << ComponentPaths::outputDirectory(s, ComponentPaths::Output::Gif);
     candidates << QStandardPaths::writableLocation(QStandardPaths::PicturesLocation)
                << QStandardPaths::writableLocation(QStandardPaths::MoviesLocation)
                << QStandardPaths::writableLocation(QStandardPaths::TempLocation)
@@ -242,13 +244,9 @@ QString ScreenRecorder::makeDefaultOutputPath() const
             continue;
         }
 
-        const QString probePath = dir.filePath(QStringLiteral(".eshot_write_test.tmp"));
-        QFile probe(probePath);
-        if (!probe.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        QTemporaryFile probe(dir.filePath(QStringLiteral(".eshot_write_XXXXXX")));
+        if (!probe.open())
             continue;
-        }
-        probe.close();
-        QFile::remove(probePath);
         return uniqueRecordingOutputPath(dir.filePath(fileName), fileExists);
     }
 
@@ -476,11 +474,20 @@ void ScreenRecorder::handlePortalSegmentEnded(int exitCode, QProcess::ExitStatus
 
     if (resumeSegment) {
         m_portalResuming = false;
-        if (!expectedStop)
+        if (!expectedStop) {
             qWarning() << "ScreenRecorder: cannot resume portal recording:" << stderrText;
+            m_warnings << TranslationManager::tr("recWarnEndNotSaved");
+        }
         m_stopping = true;
         finishPortalRecording();
         return;
+    }
+
+    // A failed first launch can be retried without losing any frames.
+    if (!firstSegment && disposition != RecordingSegmentDisposition::Keep) {
+        const QString warning = TranslationManager::tr("recWarnPartNotSaved");
+        if (!m_warnings.contains(warning))
+            m_warnings << warning;
     }
 
     if (m_paused && !m_stopping) {
@@ -536,8 +543,7 @@ void ScreenRecorder::finishPortalRecording()
         emit recordingFailed(QStringLiteral("no frames captured"));
         return;
     }
-    if (!startPortalVideoToGifConversion())
-        failPortalConversion(QStringLiteral("ffmpeg not found"));
+    startPortalVideoToGifConversion();
 }
 
 void ScreenRecorder::onPortalConversionFinished(int exitCode, QProcess::ExitStatus status)
@@ -743,9 +749,11 @@ bool ScreenRecorder::framesEqual(const QImage &a, const QImage &b) const
 
 bool ScreenRecorder::prepareSource(const QRect &captureRect, const QRect &displayRect)
 {
+    if (isRecording())
+        return true;
     discardPreparedSource();
 #if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS)
-    if (isRecording() || !LinuxPortalScreenCast::isWaylandSession())
+    if (!LinuxPortalScreenCast::isWaylandSession())
         return true;
     const QString missing = portalPreflightError();
     if (!missing.isEmpty()) {
@@ -852,12 +860,12 @@ bool ScreenRecorder::startWaylandPortalRecording(const QRect &captureRect)
     m_portalGifScale = gifSize != crop.cropSize ? gifSize : QSize();
     m_timeline = RecordingTimeline();
     m_portalSegmentStamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_hhmmss_zzz"));
-    // Hidden, so it does not show up in the GIF folder while recording; a
-    // crash leaves it to the stale-intermediate sweep.
-    const QString gifDirectory = QFileInfo(m_outputPath).absolutePath();
-    sweepStaleRecordingIntermediates(gifDirectory, QDateTime::currentDateTime());
-    m_portalVideoPath = gifIntermediateVideoPath(gifDirectory, m_portalSegmentStamp);
-    QFile::remove(m_portalVideoPath);
+    if (!m_workspace.create(m_outputPath)) {
+        closePortalSession();
+        emit recordingFailed(QStringLiteral("cannot create temporary recording directory"));
+        return false;
+    }
+    m_portalVideoPath = gifIntermediateVideoPath(m_workspace.path(), m_portalSegmentStamp);
 
     m_recording = true;
     m_portalRecording = true;
@@ -1034,12 +1042,13 @@ void ScreenRecorder::resumePortalRecording()
     }
     if (m_windowsFfmpeg) {
         m_portalResuming = true;
-        const QString path = recordingSegmentPath(QFileInfo(m_outputPath).absolutePath(),
+        const QString path = recordingSegmentPath(m_workspace.path(),
                                                   m_portalSegmentStamp, m_portalSegmentCount);
         QString error;
         if (startWindowsFfmpegSegment(path, &error))
             return;
         qWarning() << "ScreenRecorder: cannot resume the recording:" << error;
+        m_warnings << TranslationManager::tr("recWarnEndNotSaved");
         m_portalResuming = false;
         m_stopping = true;
         finishPortalRecording();
@@ -1047,7 +1056,7 @@ void ScreenRecorder::resumePortalRecording()
     }
     m_portalResuming = true;
     const int generation = m_portalGeneration;
-    const QString path = recordingSegmentPath(QFileInfo(m_outputPath).absolutePath(),
+    const QString path = recordingSegmentPath(m_workspace.path(),
                                               m_portalSegmentStamp, m_portalSegmentCount);
     LinuxPortalScreenCast::openPipeWireRemoteAsync(
         m_portalSessionHandle, this, [this, generation, path](QSharedPointer<int> fd) {
@@ -1057,6 +1066,7 @@ void ScreenRecorder::resumePortalRecording()
         if (startPortalSegment(fd, path, &error))
             return;
         qWarning() << "ScreenRecorder: cannot resume portal recording:" << error;
+        m_warnings << TranslationManager::tr("recWarnEndNotSaved");
         m_portalResuming = false;
         m_stopping = true;
         finishPortalRecording();
@@ -1093,6 +1103,7 @@ void ScreenRecorder::onPortalSessionClosed()
     if (!m_recording || !m_portalRecording || m_stopping)
         return;
     qInfo() << "ScreenRecorder: screen sharing was stopped from the desktop; saving the recording";
+    m_warnings << TranslationManager::tr("recWarnSharingStopped");
     stop();
 }
 
@@ -1139,27 +1150,32 @@ void ScreenRecorder::closePortalSession()
     m_portalSessionHandle.clear();
 }
 
-bool ScreenRecorder::startPortalVideoToGifConversion()
+void ScreenRecorder::startPortalVideoToGifConversion()
 {
     m_conversionFfmpeg = ffmpegPath();
-    if (m_conversionFfmpeg.isEmpty() || m_portalSegments.isEmpty()) return false;
+    if (m_conversionFfmpeg.isEmpty()) {
+        failPortalConversion(QStringLiteral("ffmpeg not found"));
+        return;
+    }
     cleanupPortalConversion();
     QFile::remove(m_outputPath);
-    const QDir dir = QFileInfo(m_outputPath).absoluteDir();
+    const QDir dir(m_workspace.path());
     m_portalPalettePath = dir.filePath(QStringLiteral(".eshot_palette_%1.png").arg(m_portalSegmentStamp));
 
     if (m_portalSegments.size() == 1) {
         if (m_portalSegments.first() != m_portalVideoPath) {
             QFile::remove(m_portalVideoPath);
-            if (!QFile::rename(m_portalSegments.first(), m_portalVideoPath))
-                return false;
+            if (!QFile::rename(m_portalSegments.first(), m_portalVideoPath)) {
+                failPortalConversion(QStringLiteral("cannot open output: ") + m_portalVideoPath);
+                return;
+            }
             m_portalSegments = {m_portalVideoPath};
         }
         startPortalConversionStage(ConversionStage::Palette,
                                    portalGifPaletteArguments(m_portalVideoPath, m_portalPalettePath, m_fps,
                                                              m_portalGifScale),
                                    portalGifPassTimeoutMs(m_recordedMs));
-        return true;
+        return;
     }
 
     // A paused recording: join the segments (stream copy) into the portal
@@ -1167,20 +1183,20 @@ bool ScreenRecorder::startPortalVideoToGifConversion()
     if (m_portalSegments.first() == m_portalVideoPath) {
         const QString firstSegment = recordingSegmentPath(dir.absolutePath(), m_portalSegmentStamp, 0);
         QFile::remove(firstSegment);
-        if (!QFile::rename(m_portalVideoPath, firstSegment))
-            return false;
+        if (!QFile::rename(m_portalVideoPath, firstSegment)) {
+            failPortalConversion(QStringLiteral("cannot open output: ") + firstSegment);
+            return;
+        }
         m_portalSegments[0] = firstSegment;
     }
     m_portalConcatListPath = dir.filePath(QStringLiteral(".eshot_segments_%1.txt").arg(m_portalSegmentStamp));
-    QFile list(m_portalConcatListPath);
-    if (!list.open(QIODevice::WriteOnly | QIODevice::Truncate))
-        return false;
-    list.write(ffmpegConcatList(m_portalSegments));
-    list.close();
+    if (!writeFfmpegConcatList(m_portalConcatListPath, m_portalSegments)) {
+        failPortalConversion(QStringLiteral("cannot open output: ") + m_portalConcatListPath);
+        return;
+    }
     startPortalConversionStage(ConversionStage::Concat,
                                ffmpegConcatArguments(m_portalConcatListPath, m_portalVideoPath),
                                segmentConcatTimeoutMs(m_recordedMs));
-    return true;
 }
 
 void ScreenRecorder::startPortalConversionStage(ConversionStage stage, const QStringList &arguments,
@@ -1404,9 +1420,9 @@ bool ScreenRecorder::startWindowsFfmpegRecording()
     updateWindowsGifScale();
     m_timeline = RecordingTimeline();
     m_portalSegmentStamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_hhmmss_zzz"));
-    sweepStaleRecordingIntermediates(dir.absolutePath(), QDateTime::currentDateTime());
-    m_portalVideoPath = gifIntermediateVideoPath(dir.absolutePath(), m_portalSegmentStamp);
-    QFile::remove(m_portalVideoPath);
+    if (!m_workspace.create(m_outputPath))
+        return false;
+    m_portalVideoPath = gifIntermediateVideoPath(m_workspace.path(), m_portalSegmentStamp);
 
     m_recording = true;
     m_portalRecording = true;
@@ -1558,7 +1574,7 @@ QSize ScreenRecorder::boundedOutputSize(const QSize &sourceSize) const
     if (sourceSize.isEmpty()) return sourceSize;
 
     QSettings s("EShot", "EShot");
-    const int maxSide = qBound(320, s.value("recordingMaxSide", 1280).toInt(), 3840);
+    const int maxSide = qBound(MinGifMaxSide, s.value("recordingMaxSide", DefaultGifMaxSide).toInt(), MaxGifMaxSide);
     if (sourceSize.width() <= maxSide && sourceSize.height() <= maxSide)
         return sourceSize;
 

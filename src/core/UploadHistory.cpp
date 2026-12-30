@@ -1,6 +1,7 @@
 #include "UploadHistory.h"
 #include "ImageUploader.h"
 
+#include <utility>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -23,23 +24,24 @@ QString UploadHistory::defaultFilePath()
 
 bool UploadHistory::add(const Entry &entry)
 {
-    m_entries.prepend(entry);
-    while (m_entries.size() > MaxEntries)
-        m_entries.removeLast();
-    return save();
+    auto next = m_entries;
+    next.prepend(entry);
+    while (next.size() > MaxEntries)
+        next.removeLast();
+    return save(next);
 }
 
 bool UploadHistory::remove(int index)
 {
     if (index < 0 || index >= m_entries.size()) return false;
-    m_entries.removeAt(index);
-    return save();
+    auto next = m_entries;
+    next.removeAt(index);
+    return save(next);
 }
 
 bool UploadHistory::clear()
 {
-    m_entries.clear();
-    return save();
+    return save({});
 }
 
 qint64 UploadHistory::lifetimeSeconds(int provider)
@@ -82,10 +84,10 @@ void UploadHistory::load()
     }
 }
 
-bool UploadHistory::save() const
+bool UploadHistory::save(QList<Entry> entries)
 {
     QJsonArray items;
-    for (const Entry &e : m_entries) {
+    for (const Entry &e : std::as_const(entries)) {
         QJsonObject o;
         o.insert(QStringLiteral("time"), e.time.toUTC().toString(Qt::ISODate));
         o.insert(QStringLiteral("provider"), e.provider);
@@ -106,6 +108,9 @@ bool UploadHistory::save() const
     QDir().mkpath(QFileInfo(m_filePath).absolutePath());
     QSaveFile file(m_filePath);
     if (!file.open(QIODevice::WriteOnly)) return false;
-    file.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
-    return file.commit();
+    const QByteArray data = QJsonDocument(root).toJson(QJsonDocument::Compact);
+    if (file.write(data) != data.size() || !file.commit())
+        return false;
+    m_entries.swap(entries);
+    return true;
 }

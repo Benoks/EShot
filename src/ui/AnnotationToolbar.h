@@ -25,6 +25,7 @@ public:
     void setUndoEnabled(bool enabled);
     void setRedoEnabled(bool enabled);
     void setColor(const QColor &color);
+    void chooseColor(const QColor &color);
     void setSelectionLocked(bool locked);
     bool hasVisibleTools() const;
 

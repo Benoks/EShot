@@ -40,7 +40,7 @@ public:
 
 private:
     void load();
-    bool save() const;
+    bool save(QList<Entry> entries);
 
     QString m_filePath;
     QList<Entry> m_entries;

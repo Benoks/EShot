@@ -3,6 +3,7 @@
 
 #include "core/LinuxPortalScreenCast.h"
 #include "LinuxRecordingSupport.h"
+#include "RecordingSegments.h"
 #include "RecordingControlLayout.h"
 #include "RecordingSettingsPolicy.h"
 #include "WindowsRecordingSupport.h"
@@ -20,6 +21,8 @@
 #include <atomic>
 #include <thread>
 
+struct RecordingAudioDevices;
+
 class VideoRecorder : public QObject {
     Q_OBJECT
 
@@ -27,8 +30,8 @@ public:
     explicit VideoRecorder(QObject *parent = nullptr);
     ~VideoRecorder() override;
 
-    // Also true while the encoder is starting up (before recordingStarted()).
-    bool isRecording() const { return m_recording || m_starting || isFinalizing(); }
+    // Also true while checking audio and starting the encoder.
+    bool isRecording() const { return m_checkingAudio || m_recording || m_starting || isFinalizing(); }
     bool isPaused() const { return m_paused; }
     bool isFinalizing() const { return m_muxProcess != nullptr || m_concatProcess != nullptr; }
     QRect captureRect() const { return m_displayRect.isValid() ? m_displayRect : m_captureRect; }
@@ -111,14 +114,15 @@ private:
     void stopSystemAudioCapture();
     void removeRecordingFiles();
     bool startSystemAudioMux();
+    QString keepSystemAudio();
     void useVideoWithoutSystemAudio(const QString &warning);
     void cleanupMuxProcess();
     bool startWaylandPortalRecording(const QRect &captureRect);
     QString gstLaunchPath() const;
     void discardPreparedSource();
-    // Windows backend: resolves the dshow inputs, starts the first segment
-    // and waits (asynchronously) for FFmpeg to report progress.
-    void resolveWindowsAudioInputs();
+    void resolveAudioInputs(const RecordingAudioDevices &devices);
+    void startCapture(const QString &outputPath);
+    // Windows waits asynchronously for FFmpeg to report progress.
     bool startWindowsCapture(QString *error);
     void readFfmpegOutput(QProcess *process);
     void handleFfmpegLine(const QString &line);
@@ -156,6 +160,7 @@ private:
     // `audio=` names passed to dshow (Windows); empty when not recorded.
     QString m_desktopDshowInput;
     QString m_microphoneDshowInput;
+    bool m_checkingAudio = false;
     bool m_starting = false;
     bool m_stopAfterStart = false;
     bool m_startupRetried = false;
@@ -207,7 +212,7 @@ private:
     // One file per active span; m_segmentPath is the one being written.
     QStringList m_segmentPaths;
     QString m_segmentPath;
-    QString m_segmentDirectory;
+    RecordingWorkspace m_workspace;
     QString m_segmentStamp;
     QString m_concatListPath;
     int m_segmentCount = 0;

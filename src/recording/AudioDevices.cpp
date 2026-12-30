@@ -1,18 +1,17 @@
 #include "AudioDevices.h"
 #include "LinuxRecordingSupport.h"
 
+#include <QFutureWatcher>
+#include <QPromise>
 #include <QCoreApplication>
 #include <QHash>
 #include <QObject>
 #include <QPointer>
 #include <QProcess>
 #include <QRegularExpression>
-#include <QSet>
 #include <QThreadPool>
 
-#include <chrono>
-#include <condition_variable>
-#include <mutex>
+#include <utility>
 
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -68,27 +67,39 @@ int findDshowDevice(const QList<DshowAudioDevice> &devices, const QString &name)
     return uniqueCandidate(partial);
 }
 
-#ifdef Q_OS_WIN
+// Only the worker runs on the thread pool. The watcher and callback belong
+// to the requesting thread, and can disappear while the scan is in flight.
+template<typename Result, typename Worker, typename Callback>
+void scanAsync(QObject *context, Worker worker, Callback callback, const QString &name = {})
+{
+    using Watcher = QFutureWatcher<Result>;
+    auto *watcher = new Watcher(context);
+    watcher->setObjectName(name);
+    QObject::connect(watcher, &Watcher::finished, context, [watcher, callback]() {
+        watcher->deleteLater();
+        callback(watcher->result());
+    });
+    QPromise<Result> promise;
+    promise.start();
+    watcher->setFuture(promise.future());
+    QThreadPool::globalInstance()->start([promise = std::move(promise), worker]() mutable {
+        promise.addResult(worker());
+        promise.finish();
+    });
+}
+
+#ifndef Q_OS_WIN
+RecordingAudioDevices scanLinuxMicrophones()
+{
+    RecordingAudioDevices result;
+    result.microphones = discoverLinuxMicrophoneDevices(&result.discoveryOk);
+    return result;
+}
+#else
 struct PendingDshowRequest {
-    QString ffmpegPath;
     QPointer<QObject> context;
     std::function<void(const QList<DshowAudioDevice> &)> callback;
 };
-
-struct DshowDeviceCache {
-    std::mutex mutex;
-    std::condition_variable finished;
-    QHash<QString, QList<DshowAudioDevice>> devices;
-    QList<DshowAudioDevice> lastDevices;
-    QSet<QString> inFlight;
-    QList<PendingDshowRequest> pending;
-};
-
-DshowDeviceCache &dshowDeviceCache()
-{
-    static DshowDeviceCache cache;
-    return cache;
-}
 
 QList<DshowAudioDevice> enumerateDshowAudioDevices(const QString &ffmpegPath)
 {
@@ -108,24 +119,46 @@ QList<DshowAudioDevice> enumerateDshowAudioDevices(const QString &ffmpegPath)
     return parseDshowAudioDeviceList(QString::fromUtf8(process.readAll()));
 }
 
-void deliverDshowAudioDevices(const QString &ffmpegPath)
+// The cache and subscribers live entirely on the GUI thread. One FFmpeg
+// process serves simultaneous UI and recording requests for the same binary.
+void requestDshowDevices(const QString &ffmpegPath, QObject *context, bool refreshCached,
+                         const std::function<void(const QList<DshowAudioDevice> &)> &callback)
 {
-    DshowDeviceCache &cache = dshowDeviceCache();
-    QList<PendingDshowRequest> ready;
-    QList<DshowAudioDevice> devices;
-    {
-        std::lock_guard<std::mutex> lock(cache.mutex);
-        devices = cache.devices.value(ffmpegPath);
-        for (int i = cache.pending.size() - 1; i >= 0; --i) {
-            if (cache.pending.at(i).ffmpegPath == ffmpegPath)
-                ready.prepend(cache.pending.takeAt(i));
-        }
+    static QHash<QString, QList<DshowAudioDevice>> cache;
+    static QHash<QString, QList<PendingDshowRequest>> pending;
+    if (!context || !callback)
+        return;
+    if (ffmpegPath.isEmpty()) {
+        callback({});
+        return;
     }
-    for (const PendingDshowRequest &request : std::as_const(ready)) {
-        if (request.context && request.callback)
-            request.callback(devices);
+    const auto cached = cache.value(ffmpegPath);
+    if (!cached.isEmpty() && !refreshCached) {
+        callback(cached);
+        return;
     }
+    auto &requests = pending[ffmpegPath];
+    requests.append(PendingDshowRequest{QPointer<QObject>(context), callback});
+    if (requests.size() == 1) {
+        scanAsync<QList<DshowAudioDevice>>(QCoreApplication::instance(), [ffmpegPath]() {
+            return enumerateDshowAudioDevices(ffmpegPath);
+        }, [ffmpegPath](const QList<DshowAudioDevice> &found) {
+            // A driver may still be waking up. Keep the last good list.
+            if (!found.isEmpty())
+                cache.insert(ffmpegPath, found);
+            const auto devices = cache.value(ffmpegPath);
+            const auto ready = pending.take(ffmpegPath);
+            for (const PendingDshowRequest &request : ready) {
+                if (request.context && request.callback)
+                    request.callback(devices);
+            }
+        });
+    }
+    if (!cached.isEmpty())
+        callback(cached);
 }
+
+QString windowsDefaultCaptureDeviceName();
 #endif
 }
 
@@ -138,14 +171,22 @@ QString defaultDesktopAudioDevice()
 #endif
 }
 
-QList<QPair<QString, QString>> microphoneAudioDevices()
+void requestMicrophoneDevices(const QString &ffmpegPath, QObject *context,
+                              const std::function<void(const MicrophoneList &)> &callback)
 {
 #ifdef Q_OS_WIN
-    DshowDeviceCache &cache = dshowDeviceCache();
-    std::lock_guard<std::mutex> lock(cache.mutex);
-    return dshowMicrophoneDevices(cache.lastDevices);
+    requestDshowAudioDevices(ffmpegPath, context, [callback](const QList<DshowAudioDevice> &devices) {
+        callback(dshowMicrophoneDevices(devices));
+    });
 #else
-    return discoverLinuxMicrophoneDevices();
+    Q_UNUSED(ffmpegPath);
+    // Coalesce repeated drawer openings. The watcher belongs to the UI,
+    // while the worker captures no widgets and can safely outlive the window.
+    const auto name = QStringLiteral("eshotMicrophoneScan");
+    if (context->findChild<QObject *>(name, Qt::FindDirectChildrenOnly))
+        return;
+    scanAsync<RecordingAudioDevices>(context, scanLinuxMicrophones,
+        [callback](const RecordingAudioDevices &result) { callback(result.microphones); }, name);
 #endif
 }
 
@@ -282,68 +323,11 @@ QString dshowAudioInputName(const DshowAudioDevice &device)
     return device.alternativeName.isEmpty() ? device.name : device.alternativeName;
 }
 
-void refreshDshowAudioDevices(const QString &ffmpegPath, bool onlyIfMissing)
-{
-#ifdef Q_OS_WIN
-    if (ffmpegPath.isEmpty())
-        return;
-    DshowDeviceCache &cache = dshowDeviceCache();
-    {
-        std::lock_guard<std::mutex> lock(cache.mutex);
-        if (cache.inFlight.contains(ffmpegPath))
-            return;
-        if (onlyIfMissing && cache.devices.contains(ffmpegPath))
-            return;
-        cache.inFlight.insert(ffmpegPath);
-    }
-    QThreadPool::globalInstance()->start([ffmpegPath]() {
-        const QList<DshowAudioDevice> found = enumerateDshowAudioDevices(ffmpegPath);
-        DshowDeviceCache &cache = dshowDeviceCache();
-        {
-            std::lock_guard<std::mutex> lock(cache.mutex);
-            // An empty run (driver still waking up) keeps the last good list.
-            if (!found.isEmpty() || !cache.devices.contains(ffmpegPath))
-                cache.devices.insert(ffmpegPath, found);
-            if (!found.isEmpty())
-                cache.lastDevices = found;
-            cache.inFlight.remove(ffmpegPath);
-        }
-        cache.finished.notify_all();
-        if (QCoreApplication *app = QCoreApplication::instance()) {
-            QMetaObject::invokeMethod(app, [ffmpegPath]() {
-                deliverDshowAudioDevices(ffmpegPath);
-            }, Qt::QueuedConnection);
-        }
-    });
-#else
-    Q_UNUSED(ffmpegPath);
-    Q_UNUSED(onlyIfMissing);
-#endif
-}
-
 void requestDshowAudioDevices(const QString &ffmpegPath, QObject *context,
                               const std::function<void(const QList<DshowAudioDevice> &)> &callback)
 {
 #ifdef Q_OS_WIN
-    if (ffmpegPath.isEmpty()) {
-        if (callback)
-            callback({});
-        return;
-    }
-    DshowDeviceCache &cache = dshowDeviceCache();
-    bool cached = false;
-    QList<DshowAudioDevice> devices;
-    {
-        std::lock_guard<std::mutex> lock(cache.mutex);
-        cached = cache.devices.contains(ffmpegPath);
-        devices = cache.devices.value(ffmpegPath);
-        // Also deliver the refreshed list, which may contain a device that
-        // was plugged in since the cache was filled.
-        cache.pending.append(PendingDshowRequest{ffmpegPath, QPointer<QObject>(context), callback});
-    }
-    if (cached && callback)
-        callback(devices);
-    refreshDshowAudioDevices(ffmpegPath);
+    requestDshowDevices(ffmpegPath, context, true, callback);
 #else
     Q_UNUSED(ffmpegPath);
     Q_UNUSED(context);
@@ -352,29 +336,33 @@ void requestDshowAudioDevices(const QString &ffmpegPath, QObject *context,
 #endif
 }
 
-QList<DshowAudioDevice> cachedDshowAudioDevices(const QString &ffmpegPath, int waitMs)
+void requestRecordingAudioDevices(const QString &ffmpegPath, bool needDefaultCapture,
+                                  QObject *context,
+                                  const std::function<void(const RecordingAudioDevices &)> &callback)
 {
 #ifdef Q_OS_WIN
-    if (ffmpegPath.isEmpty())
-        return {};
-    refreshDshowAudioDevices(ffmpegPath, true);
-    DshowDeviceCache &cache = dshowDeviceCache();
-    std::unique_lock<std::mutex> lock(cache.mutex);
-    cache.finished.wait_for(lock, std::chrono::milliseconds(qMax(0, waitMs)), [&cache, &ffmpegPath]() {
-        return cache.devices.contains(ffmpegPath);
-    });
-    return cache.devices.value(ffmpegPath);
+    requestDshowDevices(ffmpegPath, context, false,
+        [context, needDefaultCapture, callback](const QList<DshowAudioDevice> &devices) {
+            if (!needDefaultCapture || devices.isEmpty()) {
+                callback({devices, {}});
+                return;
+            }
+            // Resolve the current Windows default, even for a cached list.
+            scanAsync<QString>(context, windowsDefaultCaptureDeviceName,
+                [devices, callback](const QString &name) { callback({devices, name}); });
+        });
 #else
     Q_UNUSED(ffmpegPath);
-    Q_UNUSED(waitMs);
-    return {};
+    Q_UNUSED(needDefaultCapture);
+    scanAsync<RecordingAudioDevices>(context, scanLinuxMicrophones, callback);
 #endif
 }
 
+#ifdef Q_OS_WIN
+namespace {
 QString windowsDefaultCaptureDeviceName()
 {
     QString name;
-#ifdef Q_OS_WIN
     HRESULT initHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool shouldUninit = SUCCEEDED(initHr);
     if (FAILED(initHr) && initHr != RPC_E_CHANGED_MODE)
@@ -403,6 +391,7 @@ QString windowsDefaultCaptureDeviceName()
     }
     if (shouldUninit)
         CoUninitialize();
-#endif
     return name;
 }
+}
+#endif

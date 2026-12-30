@@ -4,7 +4,10 @@
 #include <QObject>
 #include <QString>
 #include <QPixmap>
-#include <QSet>
+#include <QSharedPointer>
+#include <functional>
+
+class QTemporaryFile;
 
 class QProcess;
 
@@ -28,14 +31,17 @@ signals:
     void languageResolved(const QString &languageArgument);
 
 private:
-    void startAutomaticRecognition(const QString &imagePath, const QString &tessdataDirectory,
-                                   const QString &preferredLanguage);
-    void startRecognitionProcess(const QString &imagePath, const QString &tessdataDirectory,
-                                 const QString &languageArgument);
-    void failAndRemoveImage(const QString &imagePath, const QString &reason);
+    friend class OcrEngineTests;
+    void startAutomaticRecognition(const QString &preferredLanguage);
+    void startPass(const QString &languages,
+                   const std::function<void(const QString &)> &scriptDetected = {});
+    void stopProcess();
+    void failAndRemoveImage(const QString &reason);
 
+    QString m_executable;
+    QString m_tessdata;
     QProcess *m_proc = nullptr;
-    QSet<QString> m_pendingFiles;
+    QSharedPointer<QTemporaryFile> m_inputImage;
 };
 
 #endif

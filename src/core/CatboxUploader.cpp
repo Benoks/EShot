@@ -8,7 +8,6 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QPointer>
-#include <QSettings>
 #include <QDebug>
 #include <QCoreApplication>
 
@@ -29,14 +28,7 @@ QString sanitizedFileName(const QString &filePath)
 
 CatboxUploader::CatboxUploader(QObject *parent) : ImageUploader(parent)
 {
-    m_userHash = SecureCredentialStore::read(QStringLiteral("catboxUserHash")).trimmed();
-    if (m_userHash.isEmpty()) {
-        QSettings s("EShot", "EShot");
-        m_userHash = SecureCredentialStore::migrateLegacyToken(
-            s, QStringLiteral("catboxUserHash"), [](const QString &key, const QString &token) {
-                return token.isEmpty() || SecureCredentialStore::write(key, token);
-            }).trimmed();
-    }
+    m_userHash = loadCredential(QStringLiteral("catboxUserHash"));
 }
 
 CatboxUploader::~CatboxUploader()
@@ -90,7 +82,7 @@ void CatboxUploader::upload()
     }
 
     QHttpPart filePart;
-    filePart.setHeader(QNetworkRequest::ContentTypeHeader, QVariant(QStringLiteral("image/png")));
+    filePart.setHeader(QNetworkRequest::ContentTypeHeader, QVariant(imageMimeType()));
     filePart.setHeader(QNetworkRequest::ContentDispositionHeader,
                    QVariant(QStringLiteral("form-data; name=\"fileToUpload\"; filename=\"%1\"")
                                 .arg(sanitizedFileName(imagePath()))));

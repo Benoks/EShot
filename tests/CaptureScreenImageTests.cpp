@@ -32,6 +32,8 @@ private slots:
     void exportsHiDpiOutputAtNativeResolution();
     void cropsUnscaledOutputWithoutChangingAnyPixels();
     void previewsUnscaledOutputWithoutChangingAnyPixels();
+    void fullMonitorSelectionLeavesThePreviewUndimmed();
+    void dimsOnlyUnselectedPixelsInTheRepaintRegion();
     void preservesCrossOutputSelectionWithSharpPixelDuplication();
     void handlesNegativeOutputPositionsAndDesktopGaps();
     void keepsFractionalScaleSelectionSizeStable();
@@ -80,6 +82,40 @@ void CaptureScreenImageTests::previewsUnscaledOutputWithoutChangingAnyPixels()
     QVERIFY(painter.testRenderHint(QPainter::SmoothPixmapTransform));
     painter.end();
     QCOMPARE(preview.copy(screens[1].logical), screens[1].image);
+}
+
+void CaptureScreenImageTests::fullMonitorSelectionLeavesThePreviewUndimmed()
+{
+    QImage original(QSize(80, 60), QImage::Format_RGB32);
+    original.fill(QColor(192, 211, 239));
+    original.setPixelColor(40, 30, Qt::red);
+
+    QImage preview = original;
+    QPainter painter(&preview);
+    paintCaptureDimming(&painter, preview.rect(), QRect(), 100);
+    QVERIFY(preview.pixelColor(20, 20).red() < original.pixelColor(20, 20).red());
+
+    // A double-click on the only monitor selects the entire canvas.
+    painter.drawImage(QPoint(), original);
+    paintCaptureDimming(&painter, preview.rect(), preview.rect(), 100);
+    painter.end();
+    QCOMPARE(preview, original);
+}
+
+void CaptureScreenImageTests::dimsOnlyUnselectedPixelsInTheRepaintRegion()
+{
+    QImage preview(QSize(160, 60), QImage::Format_RGB32);
+    preview.fill(Qt::white);
+    QPainter painter(&preview);
+    const QRect leftMonitor(0, 0, 80, 60);
+    const QRect dirty(60, 10, 50, 20);
+    paintCaptureDimming(&painter, dirty, leftMonitor, 100);
+    QVERIFY(!painter.hasClipping());
+    painter.end();
+
+    QCOMPARE(preview.pixelColor(79, 20), QColor(Qt::white));
+    QCOMPARE(preview.pixelColor(80, 20), QColor(155, 155, 155));
+    QCOMPARE(preview.pixelColor(110, 20), QColor(Qt::white));
 }
 
 void CaptureScreenImageTests::preservesCrossOutputSelectionWithSharpPixelDuplication()

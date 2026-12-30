@@ -3,6 +3,7 @@
 #include <QImage>
 #include <QPainter>
 #include <QRect>
+#include <QRegion>
 #include <QVector>
 
 // KWin's CaptureScreen returns the output's actual scale. Under XWayland,
@@ -23,3 +24,5 @@ QImage composeCaptureImages(const QVector<CaptureScreenImage> &screens,
 void paintCaptureImages(QPainter *painter,
                         const QVector<CaptureScreenImage> &screens,
                         const QPoint &canvasOrigin);
+void paintCaptureDimming(QPainter *painter, const QRegion &dirty,
+                         const QRect &selection, int opacity);

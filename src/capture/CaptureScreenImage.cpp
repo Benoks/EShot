@@ -100,3 +100,16 @@ void paintCaptureImages(QPainter *painter,
     }
     painter->restore();
 }
+
+void paintCaptureDimming(QPainter *painter, const QRegion &dirty,
+                         const QRect &selection, int opacity)
+{
+    const QRegion outside = dirty - selection;
+    if (outside.isEmpty() || opacity == 0)
+        return;
+
+    painter->save();
+    painter->setClipRegion(outside, Qt::IntersectClip);
+    painter->fillRect(outside.boundingRect(), QColor(0, 0, 0, opacity));
+    painter->restore();
+}

@@ -10,6 +10,20 @@ private slots:
     void choosesExplicitCommands();
     void opensControlForAPlainSecondaryLaunch();
     void roundTripsControlCommand();
+    void saveTargetBelongsToOneCommand()
+    {
+        using namespace ApplicationInstanceCommand;
+        const QString path = QDir::temp().absoluteFilePath(QStringLiteral("Çekim A\nB.jpg"));
+        QString received;
+        const QByteArray wire = toWire(Capture, path);
+        QCOMPARE(wire.count('\n'), 1);
+        QCOMPARE(fromWire(wire, &received), Capture);
+        QCOMPARE(received, path);
+        QCOMPARE(fromWire(toWire(Capture), &received), Capture);
+        QVERIFY(received.isEmpty());
+        QCOMPARE(fromWire(toWire(Capture, QStringLiteral("relative.png")), &received), None);
+        QCOMPARE(fromWire("save !!!!\n", &received), None);
+    }
     void rejectsUnknownWireCommands();
 };
 

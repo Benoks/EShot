@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <QList>
 #include <QString>
 
@@ -41,6 +42,8 @@ EffectiveRecordingAudio effectiveRecordingAudio(bool desktopEnabled, int desktop
 // Defaults of the raw recording keys the recorders read.
 constexpr int DefaultGifFps = 12;            // "recordingFps"
 constexpr int LegacyDefaultGifFps = 10;      // default before quality presets
+constexpr int MinGifMaxSide = 320;
+constexpr int MaxGifMaxSide = 3840;
 constexpr int DefaultGifMaxSide = 1280;      // "recordingMaxSide"
 constexpr int DefaultGifMaxSeconds = 30;     // "recordingMaxSeconds"
 constexpr int DefaultVideoFps = 30;          // "videoRecordingFps"
@@ -50,7 +53,7 @@ constexpr int MinVideoCrf = 18;
 constexpr int MaxVideoCrf = 32;
 
 // Quality presets offered in the recording drawer and in Settings. Choosing
-// one writes the raw keys above; Custom means the raw values match no preset.
+// Custom also preserves an explicit choice that happens to match a preset.
 enum class RecordingQualityPreset
 {
     Small,
@@ -71,7 +74,7 @@ struct VideoQualityValues
     int fps = DefaultVideoFps;
 };
 
-// Selectable presets in display order (Custom is never offered for picking).
+// Named presets in display order. The controls append Custom separately.
 QList<RecordingQualityPreset> selectableRecordingQualityPresets();
 // Raw values of a preset; Custom yields the Balanced values.
 GifQualityValues gifQualityValues(RecordingQualityPreset preset);
@@ -97,6 +100,11 @@ QList<int> gifMaxSideChoices();
 // encoder's CRF runs the other way (lower CRF = higher quality).
 int videoQualitySliderValue(int crf);
 int videoCrfFromQualitySlider(int sliderValue);
-// Write a preset's raw values plus the preset key; Custom only stores the key.
+// Active recorder settings stay separate from the last edited custom pairs.
+std::optional<GifQualityValues> savedCustomGif(const QSettings &settings);
+std::optional<VideoQualityValues> savedCustomVideo(const QSettings &settings);
+void rememberCustomGif(QSettings &settings, GifQualityValues values);
+void rememberCustomVideo(QSettings &settings, VideoQualityValues values);
+// Selecting Custom for the first time keeps the current values.
 void applyGifQualityPreset(QSettings &settings, RecordingQualityPreset preset);
 void applyVideoQualityPreset(QSettings &settings, RecordingQualityPreset preset);

@@ -13,13 +13,15 @@
 class ImageUploader;
 class QGroupBox;
 class QListWidget;
+class QSettings;
 class QStackedWidget;
 
 class UploadDialog : public QDialog {
     Q_OBJECT
 
 public:
-    explicit UploadDialog(QWidget *parent = nullptr);
+    explicit UploadDialog(QWidget *parent = nullptr, QSettings *settings = nullptr,
+                          const QString &historyFile = UploadHistory::defaultFilePath());
     ~UploadDialog();
 
     void setImage(const QPixmap &pixmap);
@@ -28,7 +30,6 @@ protected:
     void showEvent(QShowEvent *event) override;
 
 private slots:
-    void onProviderChanged(int index);
     void onUploadClicked();
     void onUploading();
     void onSucceeded(const QString &url, const QString &deleteUrl);
@@ -40,8 +41,12 @@ private slots:
     void onClearHistory();
 
 private:
+    friend class UploadDialogTests;
     void translateUi();
     void setBusy(bool busy);
+    void clearResult();
+    bool authChanged() const;
+    void updateSaveAuthButton();
     void rebuildAuthSection();
     void rebuildUploader();
     void updateAuthHelp();
@@ -52,6 +57,8 @@ private:
     QPixmap m_pixmap;
     ImageUploader *m_uploader = nullptr;
     bool m_autoUploadTried = false;
+    bool m_authSaveFailed = false;
+    QSettings *m_settings;
     UploadHistory m_history;
 
     QComboBox *m_providerCombo;

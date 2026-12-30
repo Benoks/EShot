@@ -15,7 +15,7 @@ public:
     explicit ShortcutSheetLayer(QWidget *parent);
     // Covers the parent and centres the card on monitorRect. windowSelection
     // adds the window-capture gesture (click a window).
-    void open(const QRect &monitorRect, bool windowSelection = false);
+    void open(const QRect &monitorRect, bool windowSelection, bool quickCopy, bool moveDuringDrag);
 
 signals:
     void closed();
@@ -26,10 +26,12 @@ protected:
 
 private:
     QRect m_monitorRect;
+    bool m_quickCopy = false;
+    bool m_moveDuringDrag = false;
     bool m_windowSelection = false;
 };
 
 // The "?" overlay card listing every capture shortcut and mouse gesture.
 // Paints a card centred on monitorRect using the user's configured keys.
 void drawShortcutSheet(QPainter &painter, const QRect &monitorRect,
-                       bool windowSelection = false);
+                       bool windowSelection, bool quickCopy, bool moveDuringDrag);

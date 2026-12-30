@@ -6,6 +6,7 @@
 #include <QRect>
 #include <QColor>
 #include <QVector>
+#include <QCache>
 #include <QHash>
 #include <QPixmap>
 #include <QString>
@@ -167,6 +168,12 @@ public:
     // Changing a finished annotation from the quick settings. Consecutive
     // changes of one property fold into a single undo step until
     // finishPropertyEdit() (end of a slider drag, another selection).
+    // Width of the selected stroke, or the active drawing tool. Zero when
+    // the wheel should leave the current tool alone.
+    int wheelStrokeWidth() const;
+    // Zero means that the selection has no such adjustable property.
+    int selectedPenWidth() const;
+    int selectedBlurIntensity() const;
     bool setAnnotationPenWidth(int index, int width);
     bool setAnnotationBlurIntensity(int index, int intensity);
     bool setAnnotationFilled(int index, bool filled);
@@ -175,6 +182,7 @@ public:
     void finishPropertyEdit() { m_propertyEditOpen = false; }
     // Adds a copy shifted by offset and returns its index, or -1.
     int duplicateAnnotation(int index, const QPoint &offset);
+    int duplicateInSelection(int index, const QRect &selection);
     void setSelectedIndex(int index);
     int selectedIndex() const { return m_selectedIndex; }
     QRect boundingRectOf(int index) const;
@@ -203,7 +211,8 @@ private:
         QString text;
         QString fontFamily;
         int fontSize = 18;
-        QRect boundingRect;
+        // Inclusive point bounds, maintained as a freehand stroke grows.
+        QRect strokeBounds;
         int counterValue = 0;
         // Circle size of a counter; points[1], when present, is its pointer target.
         int counterDiameter = CounterGeometry::DefaultDiameter;
@@ -231,12 +240,12 @@ private:
     enum PropertyEdit { NoPropertyEdit, PenWidthEdit, BlurIntensityEdit, FillEdit };
     void editAnnotationProperty(int index, const Annotation &updated, PropertyEdit edit);
     QVector<QPoint> shapePoints(const QPoint &pos) const;
-    void drawAnnotation(QPainter *painter, const Annotation &ann, const QPoint &offset);
+    void drawAnnotation(QPainter *painter, const Annotation &ann, const QPoint &offset, bool preview);
     void replaceAnnotation(int index, const Annotation &updated);
     void drawRedaction(QPainter *painter, Tool tool, const QRect &rect, const QPoint &offset,
-                       int intensity);
-    QPixmap redactedSnapshotRegion(Tool tool, const QRect &physicalRect, int intensity) const;
-    std::shared_ptr<QTextDocument> textDocument(const Annotation &ann, const QColor &color) const;
+                       int intensity, bool preview);
+    QPixmap redactedSnapshotRegion(Tool tool, const QRect &physicalRect, int intensity, bool preview);
+    std::shared_ptr<QTextDocument> textDocument(const Annotation &ann) const;
     QRect textBaseBackgroundRect(const Annotation &ann) const;
     QRect textBackgroundRect(const Annotation &ann) const;
     QRect paintedBounds(const Annotation &ann) const;
@@ -292,9 +301,11 @@ private:
     bool m_textBold = true;
     TextBackground m_textBackground = TextBox;
     int m_hiddenIndex = -1;
-    // Blurring is expensive and paintEvent runs on every mouse move; reuse
-    // results until the snapshot changes.
-    mutable QHash<QString, QPixmap> m_redactionCache;
+    // Keep at most one drag preview. Completed regions use a byte-bounded LRU.
+    friend class AnnotationEngineTests;
+    QCache<QString, QPixmap> m_redactionCache{32 * 1024 * 1024};
+    QString m_previewKey;
+    QPixmap m_previewPixmap;
     // Laying out a label is slow and paint, hit tests and bounds all ask for
     // it; documents are keyed by text, font and colour, so edits miss.
     mutable QHash<QString, std::shared_ptr<QTextDocument>> m_textDocuments;

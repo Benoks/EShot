@@ -16,6 +16,7 @@
 #include <QElapsedTimer>
 
 #include "LinuxRecordingSupport.h"
+#include "RecordingSegments.h"
 #include "RecordingControlLayout.h"
 #include "RecordingTimeline.h"
 #include "WindowsRecordingSupport.h"
@@ -40,6 +41,7 @@ public:
     QRect captureRect() const { return m_displayRect.isValid() ? m_displayRect : m_captureRect; }
     int frameCount() const { return m_frameCount; }
     int maxSeconds() const { return m_maxSeconds; }
+    QStringList warnings() const { return m_warnings; }
     // Upper bound for stop() to end in recordingStopped()/recordingFailed().
     int finalizationTimeoutMs() const;
     // How the running recording captures the screen (for the indicator's
@@ -93,7 +95,7 @@ private:
     QString gstLaunchPath() const;
     void discardPreparedSource();
     QString ffmpegPath() const;
-    bool startPortalVideoToGifConversion();
+    void startPortalVideoToGifConversion();
     void cleanupPortalConversion();
     void keepFilesOfInterruptedConversion();
     void closePortalSession();
@@ -138,6 +140,7 @@ private:
     int m_fps = 10;
     int m_maxSeconds = 0;
     int m_frameCount = 0;
+    QStringList m_warnings;
     bool m_recording = false;
     bool m_portalRecording = false;
     bool m_paused = false;
@@ -152,6 +155,7 @@ private:
     // RecordingSegments.h); m_portalSegmentPath is the one being written.
     QStringList m_portalSegments;
     QString m_portalSegmentPath;
+    RecordingWorkspace m_workspace;
     QString m_portalSegmentStamp;
     QString m_portalConcatListPath;
     QString m_portalPalettePath;

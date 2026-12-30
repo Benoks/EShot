@@ -1,3 +1,4 @@
+#include "core/HotkeyTransaction.h"
 #include <QtTest>
 #include "ui/SettingsHotkeyPolicy.h"
 #include "core/PlatformHotkey.h"
@@ -5,6 +6,44 @@
 class SettingsHotkeyPolicyTests : public QObject {
     Q_OBJECT
 private slots:
+    void overlayUsesOneCombinationAndIgnoresDisabledActions()
+    {
+        const QKeySequence copy("Ctrl+C");
+        const QKeySequence multi("Ctrl+K, Ctrl+C");
+        QVERIFY(validOverlayShortcut({}));
+        QVERIFY(validOverlayShortcut(copy));
+        QVERIFY(!validOverlayShortcut(multi));
+        QVERIFY(!validOverlayShortcut(QKeySequence(Qt::Key_Shift)));
+        QVERIFY(!validOverlayShortcut(QKeySequence("not a valid shortcut")));
+        const auto duplicates = overlayShortcutConflicts(
+            {copy, QKeySequence("C"), {}, multi, QKeySequence("Ctrl+c"), {}, multi});
+        QCOMPARE(duplicates.size(), 2);
+        QCOMPARE(duplicates.value(0, -1), 4);
+        QCOMPARE(duplicates.value(4, -1), 0);
+    }
+
+    void swapsAndRollsBackHotkeysAcrossGroups()
+    {
+        const QHash<int, UINT> initial{{1, 'A'}, {9, 'B'}, {10, 'C'}};
+        auto active = initial;
+        const auto apply = [&](const QList<HotkeyBinding> &changes) {
+            const auto before = active;
+            return replaceHotkeys(changes, [&](int id) { active.remove(id); },
+                [&](HotkeyBinding b) {
+                    if (b.virtualKey == 'Z' || active.values().contains(b.virtualKey))
+                        return false;
+                    active.insert(b.id, b.virtualKey);
+                    return true;
+                }, [&]() { QVERIFY(active.isEmpty()); active = before; });
+        };
+        QCOMPARE(apply({{9, 0, 'C'}, {10, 0, 'B'}}).id, 0);
+        QCOMPARE(active.value(9), UINT('C'));
+        QCOMPARE(apply({{1, 0, 'B'}, {9, 0, 'A'}, {10, 0, 'C'}}).id, 0);
+        const auto rotated = active;
+        QCOMPARE(apply({{1, 0, 'A'}, {9, 0, 'Z'}, {10, 0, 'B'}}).id, 9);
+        QCOMPARE(active, rotated);
+    }
+
     void windowsRecordingDefaultsAvoidAltGr()
     {
         for (RecordingHotkeyAction action : {RecordingHotkeyAction::Pause, RecordingHotkeyAction::Stop,

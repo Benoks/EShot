@@ -3,6 +3,8 @@
 #include <QString>
 #include <QStringList>
 
+class QSettings;
+
 // Locations shared by the capture overlay, recorders, OCR and Settings.
 namespace ComponentPaths {
 
@@ -11,6 +13,12 @@ QString defaultSaveDirectory();
 
 // Default folder for videos when none is configured (~/Videos/EShot).
 QString defaultVideoDirectory();
+
+enum class Output { Screenshot, Gif, Video };
+// Empty per-type preferences inherit the common directory. A custom wizard
+// directory also takes precedence over missing per-type preferences.
+QString outputPreference(const QSettings &settings, Output type);
+QString outputDirectory(const QSettings &settings, Output type);
 
 // Per-user folder for optional components (FFmpeg, Tesseract) downloaded when
 // the install folder is not writable, e.g. an all-users install in Program Files.

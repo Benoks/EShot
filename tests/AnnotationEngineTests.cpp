@@ -8,6 +8,53 @@ class AnnotationEngineTests : public QObject {
     Q_OBJECT
 
 private slots:
+    void draggingRedactionKeepsOnePreview()
+    {
+        for (auto tool : {AnnotationEngine::Pixelate, AnnotationEngine::Blur}) {
+            AnnotationEngine engine;
+            QPixmap screen(640, 360);
+            screen.fill(Qt::darkGreen);
+            engine.setScreenSnapshot(screen);
+            engine.setCurrentTool(tool);
+            engine.beginDraw({0, 0});
+            QPixmap out = screen;
+            QPainter painter(&out);
+            for (int i = 0; i < 65; ++i) {
+                engine.continueDraw({560 + i, 350});
+                engine.render(&painter, {});
+            }
+            QCOMPARE(engine.m_redactionCache.size(), 0);
+            QVERIFY(!engine.m_previewPixmap.isNull());
+            const QString key = engine.m_previewKey;
+            const qint64 pixmapKey = engine.m_previewPixmap.cacheKey();
+            engine.endDraw({624, 350});
+            engine.render(&painter, {});
+            QVERIFY(engine.m_previewPixmap.isNull());
+            QCOMPARE(engine.m_redactionCache.size(), 1);
+            const QPixmap *cached = engine.m_redactionCache.object(key);
+            QVERIFY(cached);
+            QCOMPARE(cached->cacheKey(), pixmapKey);
+            engine.releaseScreenSnapshot();
+            QCOMPARE(engine.m_redactionCache.totalCost(), 0);
+        }
+    }
+
+    void wheelUsesTheSelectedStrokeAndIgnoresOtherTools()
+    {
+        AnnotationEngine engine;
+        engine.setCurrentTool(AnnotationEngine::Arrow);
+        engine.beginDraw({10, 10});
+        engine.setPenWidth(8);
+        engine.endDraw({100, 100});
+        engine.setPenWidth(3);
+        engine.setSelectedIndex(0);
+        QCOMPARE(engine.wheelStrokeWidth(), 8);
+        engine.setSelectedIndex(-1);
+        QCOMPARE(engine.wheelStrokeWidth(), 3);
+        engine.setCurrentTool(AnnotationEngine::Text);
+        QCOMPARE(engine.wheelStrokeWidth(), 0);
+    }
+
     void rotatesRectangleAroundItsCenter();
     void undoRedoRestoresRotationAngle();
     void rotatedTextHitTestingUsesTransformedBounds();
@@ -41,6 +88,12 @@ private slots:
     void counterDragAddsAPointerThatIsPartOfTheCounter();
     void counterPointerMovesAndUndoesWithTheCounter();
     void counterPointerRendersInTheExportedImage();
+    void arrowShaftStaysBehindTheTip_data();
+    void arrowShaftStaysBehindTheTip();
+    void thickArrowWingsCanBeSelectedAndErased();
+    void strokeBoundsFollowDrawingAndMovement();
+    void quickSettingsReflectOnlyTheSelectedObject();
+    void duplicateStaysInsideTheSelection();
     void counterSizeIsStoredPerCounter();
     void shiftSnapsLinesAndArrowsTo45Degrees();
     void shiftTurnsAPenStrokeIntoAStraightLine();
@@ -706,6 +759,50 @@ void AnnotationEngineTests::counterPointerRendersInTheExportedImage()
     QCOMPARE(exported, screen.copy(40, 30, 150, 80));
 }
 
+void AnnotationEngineTests::arrowShaftStaysBehindTheTip_data()
+{
+    QTest::addColumn<AnnotationEngine::Tool>("tool");
+    QTest::addColumn<int>("width");
+    QTest::addColumn<int>("length");
+    QTest::newRow("thin") << AnnotationEngine::Arrow << 3 << 120;
+    QTest::newRow("thick") << AnnotationEngine::Arrow << 20 << 120;
+    QTest::newRow("counter") << AnnotationEngine::Counter << 8 << 120;
+    // Less space than the head needs, including a pointer just outside its circle.
+    QTest::newRow("short") << AnnotationEngine::Arrow << 20 << 6;
+    QTest::newRow("short-counter") << AnnotationEngine::Counter << 20 << 20;
+}
+
+void AnnotationEngineTests::arrowShaftStaysBehindTheTip()
+{
+    QFETCH(AnnotationEngine::Tool, tool);
+    QFETCH(int, width);
+    QFETCH(int, length);
+    AnnotationEngine engine;
+    engine.setCurrentTool(tool);
+    engine.setColor(Qt::red);
+    engine.setPenWidth(width);
+    engine.setCounterDiameter(28);
+    const QPoint tip(160, 60);
+    engine.beginDraw(tip - QPoint(length, 0));
+    engine.continueDraw(tip);
+
+    QPixmap canvas(200, 120);
+    canvas.fill(Qt::white);
+    const auto checkTip = [](const QImage &image, const QPoint &end) {
+        QCOMPARE(image.pixelColor(end - QPoint(3, 0)), QColor(Qt::red));
+        QCOMPARE(image.pixelColor(end), QColor(Qt::white));
+        // A flat cap at the tip would still stick out sideways.
+        QCOMPARE(image.pixelColor(end + QPoint(-1, 2)), QColor(Qt::white));
+    };
+    checkTip(renderEngine(engine, canvas), tip);
+    engine.endDraw(tip);
+    const QPoint offset(-12, -8);
+    const QImage exported = renderEngine(engine, canvas, offset);
+    checkTip(exported, tip + offset);
+    if (length == 120)
+        QCOMPARE(exported.pixelColor(tip + offset - QPoint(90, 0)), QColor(Qt::red));
+}
+
 void AnnotationEngineTests::counterSizeIsStoredPerCounter()
 {
     AnnotationEngine engine;
@@ -718,6 +815,100 @@ void AnnotationEngineTests::counterSizeIsStoredPerCounter()
     QCOMPARE(engine.boundingRectOf(1), QRect(140, 40, 20, 20));
     engine.setCounterDiameter(1);
     QCOMPARE(engine.counterDiameter(), 16);
+}
+
+void AnnotationEngineTests::thickArrowWingsCanBeSelectedAndErased()
+{
+    AnnotationEngine engine;
+    engine.setCurrentTool(AnnotationEngine::Arrow);
+    engine.setPenWidth(20);
+    engine.beginDraw({40, 60});
+    engine.endDraw({160, 60});
+    QCOMPARE(engine.findAnnotationAt({100, 90}), 0);
+    QCOMPARE(engine.findAnnotationAt({100, 100}), -1);
+    engine.rotateAnnotation(0, 90);
+    QCOMPARE(engine.findAnnotationAt({70, 60}), 0);
+    QVERIFY(engine.eraseAnnotationAt({130, 60}));
+}
+
+void AnnotationEngineTests::strokeBoundsFollowDrawingAndMovement()
+{
+    for (auto tool : {AnnotationEngine::Pen, AnnotationEngine::Highlighter}) {
+        AnnotationEngine engine;
+        engine.setCurrentTool(tool);
+        engine.beginDraw({20, 50});
+        const QRect initial = engine.currentPaintedBounds();
+        engine.continueDraw({4, 85});
+        QCOMPARE(engine.currentPaintedBounds(), initial.adjusted(-16, 0, 0, 35));
+        engine.setShiftHeld(true);
+        engine.continueDraw({80, 50});
+        const QRect bounds = tool == AnnotationEngine::Pen
+            ? initial.adjusted(0, 0, 60, 0) : initial.adjusted(-16, 0, 60, 35);
+        QCOMPARE(engine.currentPaintedBounds(), bounds);
+        engine.setShiftHeld(false);
+        engine.endDraw({85, 40});
+        const QRect finalBounds = bounds.adjusted(0, -10, 5, 0);
+        QCOMPARE(engine.paintedBoundsOf(0), finalBounds);
+        engine.moveAnnotation(0, {2, -1});
+        engine.endMove();
+        QCOMPARE(engine.paintedBoundsOf(0), finalBounds.translated(2, -1));
+        engine.undo();
+        QCOMPARE(engine.paintedBoundsOf(0), finalBounds);
+        const int copy = engine.duplicateAnnotation(0, {-3, 6});
+        QCOMPARE(engine.paintedBoundsOf(copy), finalBounds.translated(-3, 6));
+    }
+}
+
+void AnnotationEngineTests::quickSettingsReflectOnlyTheSelectedObject()
+{
+    AnnotationEngine engine;
+    engine.setCurrentTool(AnnotationEngine::Line);
+    engine.beginDraw({20, 10});
+    engine.endDraw({50, 60});
+    engine.setCurrentTool(AnnotationEngine::Pixelate);
+    engine.beginDraw({40, 30});
+    engine.endDraw({70, 50});
+    engine.setPenWidth(7);
+    engine.setBlurIntensity(30);
+    engine.setSelectedIndex(0);
+    QCOMPARE(engine.selectedPenWidth(), 3);
+    QCOMPARE(engine.selectedBlurIntensity(), 0);
+    QVERIFY(engine.setAnnotationPenWidth(0, 11));
+    QCOMPARE(engine.selectedPenWidth(), 11);
+    QCOMPARE(engine.penWidth(), 7);
+    engine.undo();
+    QCOMPARE(engine.selectedPenWidth(), 3);
+    engine.setSelectedIndex(1);
+    QCOMPARE(engine.selectedPenWidth(), 0);
+    QCOMPARE(engine.selectedBlurIntensity(), 16);
+    QVERIFY(engine.setAnnotationBlurIntensity(1, 22));
+    QCOMPARE(engine.selectedBlurIntensity(), 22);
+    QCOMPARE(engine.blurIntensity(), 30);
+    engine.setSelectedIndex(-1);
+    QCOMPARE(engine.selectedPenWidth(), 0);
+    QCOMPARE(engine.selectedBlurIntensity(), 0);
+}
+
+void AnnotationEngineTests::duplicateStaysInsideTheSelection()
+{
+    const QRect selection(20, 30, 240, 190);
+    AnnotationEngine engine;
+    engine.setCurrentTool(AnnotationEngine::Rectangle);
+    engine.beginDraw({250, 210});
+    engine.endDraw({258, 218});
+    const int corner = engine.duplicateInSelection(0, selection);
+    QCOMPARE(engine.boundingRectOf(corner), engine.boundingRectOf(0).translated(-16, -16));
+
+    engine.beginDraw({50, 198});
+    engine.endDraw({74, 210});
+    engine.rotateAnnotation(2, 45);
+    const int rotated = engine.duplicateInSelection(2, selection);
+    QCOMPARE(engine.boundingRectOf(rotated), engine.boundingRectOf(2).translated(16, -16));
+    QVERIFY(selection.contains(engine.boundingRectOf(rotated)));
+
+    const QRect tiny(248, 208, 12, 12);
+    const int copy = engine.duplicateInSelection(0, tiny);
+    QVERIFY(tiny.contains(engine.boundingRectOf(copy)));
 }
 
 QTEST_MAIN(AnnotationEngineTests)

@@ -7,7 +7,7 @@
 #define RepoRoot       AddBackslash(SourcePath) + "..\.."
 
 #define MyAppName      "EShot"
-#define MyAppVersion   "5.0.1"
+#define MyAppVersion   "5.1.0"
 #define MyAppPublisher "EShot"
 #define MyAppURL       "https://github.com/Benoks/EShot"
 #define MyAppExeName   "EShot.exe"
@@ -39,6 +39,8 @@ OutputDir=installer_output
 OutputBaseFilename=EShot_Setup_v{#MyAppVersion}
 Compression=lzma2/ultra64
 SolidCompression=yes
+; Close only the exact installed copy through its normal exit path.
+CloseApplications=no
 
 WizardStyle=modern
 LanguageDetectionMethod=none
@@ -94,7 +96,8 @@ turkish.GroupComment=Ekran görüntüsü aracı
 turkish.UninstallEntry=Kaldır {#MyAppName}
 turkish.LaunchAfterInstall={#MyAppName}'ı başlat
 turkish.AlreadyInstalled=zaten yüklü
-turkish.EShotStillSaving=EShot hâlâ bir kaydı kaydediyor. Beklemeye devam edilsin mi?%n%nHayır derseniz EShot hemen kapatılır ve kayıt kaybolabilir.
+turkish.EShotStillSaving=EShot hâlâ çalışıyor. Kaydın bitmesini beklemek istiyor musunuz? Hayır seçeneği kurulumu durdurur.
+turkish.EShotBusy=Devam etmeden önce bu klasördeki EShot uygulamasını kapatın.
 
 english.CreateDesktopShortcut=Create desktop shortcut
 english.AutoStartWithWindows=Auto-start with Windows
@@ -120,7 +123,8 @@ english.GroupComment=Screenshot tool
 english.UninstallEntry=Uninstall {#MyAppName}
 english.LaunchAfterInstall=Launch {#MyAppName}
 english.AlreadyInstalled=already installed
-english.EShotStillSaving=EShot is still saving a recording. Keep waiting?%n%nIf you choose No, EShot is closed now and the recording may be lost.
+english.EShotStillSaving=EShot is still running. Wait for it to finish saving? Choosing No stops setup.
+english.EShotBusy=Please close the EShot application in this folder before continuing.
 
 [Tasks]
 Name: "desktopicon";  Description: "{cm:CreateDesktopShortcut}"; GroupDescription: "{cm:AdditionalIcons}"
@@ -219,8 +223,6 @@ Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchAfterInstall}"; Flags: shellexec nowait postinstall skipifsilent
 
 [UninstallRun]
-; Fallback only: CurUninstallStepChanged first asks EShot to quit normally.
-Filename: "{cmd}"; Parameters: "/C taskkill /F /IM {#MyAppExeName}"; Flags: runhidden; RunOnceId: "KillEShot"
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command ""Unregister-ScheduledTask -TaskName '{#MyAppName}' -Confirm:$false -ErrorAction SilentlyContinue"""; Flags: runhidden; RunOnceId: "DeleteEShotStartupTask"
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command ""Unregister-ScheduledTask -TaskName 'EShot Elevated' -Confirm:$false -ErrorAction SilentlyContinue"""; Flags: runhidden; RunOnceId: "DeleteEShotElevatedTask"
 
@@ -251,67 +253,77 @@ begin
     RegDeleteValue(RootKey, RunKey, '{#MyAppName}');
 end;
 
-function IsEShotRunning: Boolean;
+// Query the installed image only. Another session's instance must be
+// closed by its owner. Never terminate processes by their executable name.
+function InstalledEShotState(AppExe: String; WaitMs: Integer): Integer;
 var
-  ResultCode: Integer;
+  Script: String;
+  ExitCode: Integer;
 begin
-  // find.exe exits with 0 only when tasklist printed a matching process.
-  Result := Exec(ExpandConstant('{cmd}'),
-                 '/C ""' + ExpandConstant('{sys}\tasklist.exe') + '" /NH /FI "IMAGENAME eq {#MyAppExeName}" | "' +
-                 ExpandConstant('{sys}\find.exe') + '" /I "{#MyAppExeName}""',
-                 '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+  Result := 2;
+  StringChangeEx(AppExe, '''', '''''', True);
+  Script := '$ErrorActionPreference = ''Stop''; ' +
+            '$path = ''' + AppExe + '''; ' +
+            '$session = (Get-Process -Id $PID).SessionId; ' +
+            '$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; ' +
+            '$apps = @(Get-CimInstance Win32_Process -Filter ''Name = ''''EShot.exe'''''' | ' +
+            'Where-Object { $_.ExecutablePath -eq $path }); ' +
+            'foreach ($app in $apps) { ' +
+            'if ($app.SessionId -ne $session) { exit 2 }; ' +
+            '$owner = Invoke-CimMethod -InputObject $app -MethodName GetOwnerSid; ' +
+            'if ($owner.ReturnValue -ne 0 -or $owner.Sid -ne $sid) { exit 2 }; ' +
+            '$process = Get-Process -Id $app.ProcessId -ErrorAction SilentlyContinue; ' +
+            'if ($process -and -not $process.WaitForExit(' + IntToStr(WaitMs) + ')) { exit 17 } }; exit 0';
+  if Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+          '-NoProfile -NonInteractive -WindowStyle Hidden -Command "' + Script + '"',
+          '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then
+    Result := ExitCode;
 end;
 
-function WaitForEShotExit(TimeoutMs: Integer): Boolean;
+function CloseRunningEShot: Boolean;
 var
-  Waited: Integer;
-begin
-  Waited := 0;
-  Result := not IsEShotRunning;
-  while (not Result) and (Waited < TimeoutMs) do begin
-    Sleep(250);
-    Waited := Waited + 250;
-    Result := not IsEShotRunning;
-  end;
-end;
-
-// Ask the running EShot to quit through its single-instance channel so it can
-// finish a recording and write pending settings, then force it only if needed.
-// Saving a long recording can take many minutes (EShot's own quit watchdog
-// grows with the recording), so wait for it: the user may give up, unattended
-// Setup forces it after half an hour.
-procedure CloseRunningEShot;
-var
-  ResultCode: Integer;
-  Waited: Integer;
-  Silent: Boolean;
   AppExe: String;
+  State, ResultCode, Waited: Integer;
+  Silent: Boolean;
 begin
-  if not IsEShotRunning then
-    Exit;
+  Result := True;
   AppExe := ExpandConstant('{app}\{#MyAppExeName}');
-  if FileExists(AppExe) and
-     Exec(AppExe, '--quit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then begin
-    if IsUninstaller then
-      Silent := UninstallSilent
-    else
-      Silent := WizardSilent;
-    Waited := 0;
-    while not WaitForEShotExit(120000) do begin
-      Waited := Waited + 120000;
-      if Silent then begin
-        if Waited >= 1800000 then
-          Break;
-      end else if MsgBox(CustomMessage('EShotStillSaving'), mbConfirmation, MB_YESNO) = IDNO then
-        Break;
-    end;
-  end;
-  if not IsEShotRunning then
+  if not FileExists(AppExe) then
     Exit;
-  Exec(ExpandConstant('{cmd}'), '/C taskkill /F /IM {#MyAppExeName}', '', SW_HIDE,
-       ewWaitUntilTerminated, ResultCode);
-  // Wait until the process is gone so its file locks are released.
-  WaitForEShotExit(3000);
+  State := InstalledEShotState(AppExe, 0);
+  if State = 0 then
+    Exit;
+  Result := False;
+  if State <> 17 then
+    Exit;
+  if not Exec(AppExe, '--quit', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    Exit;
+  if ResultCode <> 0 then
+    Exit;
+  if IsUninstaller then
+    Silent := UninstallSilent
+  else
+    Silent := WizardSilent;
+  Waited := 0;
+  repeat
+    State := InstalledEShotState(AppExe, 120000);
+    if State <> 17 then
+      Break;
+    Waited := Waited + 120000;
+    if Silent then begin
+      if Waited >= 1800000 then
+        Break;
+    end else if MsgBox(CustomMessage('EShotStillSaving'), mbConfirmation, MB_YESNO) = IDNO then
+      Break;
+  until False;
+  Result := State = 0;
+end;
+
+function InitializeUninstall: Boolean;
+begin
+  Result := CloseRunningEShot;
+  if not Result and not UninstallSilent then
+    MsgBox(CustomMessage('EShotBusy'), mbError, MB_OK);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -324,8 +336,6 @@ var
 begin
   if CurUninstallStep <> usUninstall then
     Exit;
-
-  CloseRunningEShot;
 
   // Settings can enable auto-start after Setup finishes, so its Run value
   // may not appear in the install log. Never delete another EShot copy's entry.
@@ -519,6 +529,6 @@ begin
   GOcrPreinstalled := IsInstalledFile('tesseract\tesseract.exe');
   GFfmpegPreinstalled := IsInstalledFile('ffmpeg\ffmpeg.exe');
   GInstallStateFrozen := True;
-  // Close EShot if it is running (graceful first, forced as a fallback).
-  CloseRunningEShot;
+  if not CloseRunningEShot then
+    Result := CustomMessage('EShotBusy');
 end;

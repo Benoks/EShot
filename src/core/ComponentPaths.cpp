@@ -3,6 +3,7 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
+#include <QSettings>
 #include <QStandardPaths>
 #include <QTemporaryFile>
 
@@ -22,6 +23,30 @@ QString defaultVideoDirectory()
     if (moviesPath.trimmed().isEmpty())
         return QDir(defaultSaveDirectory()).filePath(QStringLiteral("Videos"));
     return QDir(moviesPath).filePath(QStringLiteral("EShot"));
+}
+
+QString outputPreference(const QSettings &settings, Output type)
+{
+    const QString key = type == Output::Screenshot ? QStringLiteral("screenshotSavePath")
+        : type == Output::Gif ? QStringLiteral("gifSavePath") : QStringLiteral("videoSavePath");
+    if (settings.contains(key))
+        return settings.value(key).toString().trimmed();
+    const QString common = settings.value("savePath").toString().trimmed();
+    const QDir root(defaultSaveDirectory());
+    if (!common.isEmpty() && QDir(common) != root)
+        return {};
+    if (type == Output::Video)
+        return defaultVideoDirectory();
+    return root.filePath(type == Output::Gif ? QStringLiteral("GIFs") : QStringLiteral("Screenshots"));
+}
+
+QString outputDirectory(const QSettings &settings, Output type)
+{
+    const QString folder = outputPreference(settings, type);
+    if (!folder.isEmpty())
+        return folder;
+    const QString common = settings.value("savePath").toString().trimmed();
+    return common.isEmpty() ? defaultSaveDirectory() : common;
 }
 
 QString userComponentsDirectory()

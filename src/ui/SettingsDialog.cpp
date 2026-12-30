@@ -1,4 +1,6 @@
+#include "MicrophoneSelector.h"
 #include "SettingsDialog.h"
+#include "../capture/AnnotationPreferences.h"
 #include "../core/ComponentPaths.h"
 #include "../core/AppLifecyclePolicy.h"
 #include "../core/ComponentDownloadPolicy.h"
@@ -31,6 +33,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPushButton>
+#include <QSaveFile>
 #include <QFileDialog>
 #include <QStandardPaths>
 #include <QGroupBox>
@@ -98,6 +101,16 @@ constexpr UINT defaultWindowCaptureVirtualKey()
 #else
     return 0;
 #endif
+}
+
+void selectGifMaxSide(QComboBox *combo, int maxSide)
+{
+    if (maxSide < MinGifMaxSide || maxSide > MaxGifMaxSide)
+        maxSide = DefaultGifMaxSide;
+    // The recording drawer and imported files also allow non-preset sizes.
+    if (combo->findData(maxSide) < 0)
+        combo->addItem(QStringLiteral("%1 px").arg(maxSide), maxSide);
+    combo->setCurrentIndex(combo->findData(maxSide));
 }
 
 QString recordingQualityPresetName(RecordingQualityPreset preset)
@@ -169,6 +182,7 @@ QVector<OverlayShortcutDef> overlayShortcutDefaults()
         {"actionDuplicate", TranslationManager::tr("actionDuplicate"), "Ctrl+D"},
         {"actionCopy", TranslationManager::actionCopy(), "Ctrl+C"},
         {"actionSave", TranslationManager::actionSave(), "Ctrl+S"},
+        {"actionSaveAs", TranslationManager::pinnedSave(), "Ctrl+Shift+S"},
         {"actionPin", TranslationManager::actionPin(), "Ctrl+P"},
         {"actionOcr", TranslationManager::actionOcr(), "Ctrl+O"},
         {"actionUpload", TranslationManager::uploadToService(), "Ctrl+U"},
@@ -512,14 +526,13 @@ bool SettingsDialog::isAutoStartEnabled()
     // Never wait for schtasks while Settings opens; see legacyAutoStartResolved.
     return s_legacyAutoStartTask == 1;
 #else
-    // Any EShot entry counts, even one that starts another copy, so that it
-    // can be switched off here; saving points it at this copy.
+    // A working login entry may belong to an installed copy while a
+    // temporary build is running. Only an explicit change should replace it.
     return LinuxAutoStartPolicy::entryEnabled(linuxAutoStartEntryText());
 #endif
 }
 
-// True when the autostart entry exists but starts a different executable
-// (Linux) and should be rewritten on save even though the box did not change.
+// The first-run wizard can explicitly select this copy for login startup.
 static bool autoStartEntryTargetsOtherCopy()
 {
 #if defined(Q_OS_UNIX) && !defined(Q_OS_MACOS)
@@ -1353,29 +1366,8 @@ QWidget* SettingsDialog::createRecordingTab()
     advancedForm->addRow(QString(), m_videoMicrophoneCheck);
 
     m_videoMicrophoneDeviceCombo = new QComboBox(advanced);
-    m_videoMicrophoneDeviceCombo->addItem(TranslationManager::tr("defaultAudioDevice"), QStringLiteral("default"));
-#ifdef Q_OS_WIN
-    // DirectShow names (what FFmpeg accepts), enumerated off the GUI thread;
-    // the list fills in from the cache and again once the refresh finishes.
-    requestDshowAudioDevices(ComponentPaths::ffmpegPath(), m_videoMicrophoneDeviceCombo,
-                             [combo = m_videoMicrophoneDeviceCombo](const QList<DshowAudioDevice> &devices) {
-        QSignalBlocker blocker(combo);
-        for (const auto &device : dshowMicrophoneDevices(devices)) {
-            if (combo->findData(device.second) < 0)
-                combo->addItem(device.first, device.second);
-        }
-        if (combo->currentIndex() <= 0) {
-            const QSettings settings("EShot", "EShot");
-            const int saved = combo->findData(settings.value("videoMicrophoneDevice", "default").toString());
-            if (saved > 0)
-                combo->setCurrentIndex(saved);
-        }
-    });
-#else
-    for (const auto &device : microphoneAudioDevices()) {
-        m_videoMicrophoneDeviceCombo->addItem(device.first, device.second);
-    }
-#endif
+    MicrophoneSelector::refresh(m_videoMicrophoneDeviceCombo,
+                                m_settings->value("videoMicrophoneDevice", "default").toString());
     m_videoMicrophoneDeviceCombo->setToolTip(TranslationManager::tr("tipVideoMicrophoneDevice"));
     auto *microphoneDeviceLabel = new QLabel(TranslationManager::audioSource(), advanced);
     advancedForm->addRow(microphoneDeviceLabel, m_videoMicrophoneDeviceCombo);
@@ -1432,9 +1424,15 @@ QWidget* SettingsDialog::createRecordingTab()
     // Presets write the override fields; edited overrides show "Custom".
     connect(m_gifQualityPresetCombo, qOverload<int>(&QComboBox::activated), this, [this](int index) {
         const auto preset = static_cast<RecordingQualityPreset>(m_gifQualityPresetCombo->itemData(index).toInt());
+        const GifQualityValues previous{m_gifSizePresetCombo->currentData().toInt(), m_recordingFpsSpin->value()};
+        if (m_gifQualityCustomChosen || gifQualityPresetFor(previous.maxSide, previous.fps) == RecordingQualityPreset::Custom)
+            m_customGif = previous;
         m_gifQualityCustomChosen = preset == RecordingQualityPreset::Custom;
         if (m_gifQualityCustomChosen) {
-            // The GIF fields are right below; keep their values.
+            if (m_customGif) {
+                selectGifMaxSide(m_gifSizePresetCombo, m_customGif->maxSide);
+                m_recordingFpsSpin->setValue(m_customGif->fps);
+            }
             m_recordingFpsSpin->setFocus(Qt::OtherFocusReason);
             syncRecordingQualityPresets();
             return;
@@ -1448,8 +1446,15 @@ QWidget* SettingsDialog::createRecordingTab()
     });
     connect(m_videoQualityPresetCombo, qOverload<int>(&QComboBox::activated), this, [this](int index) {
         const auto preset = static_cast<RecordingQualityPreset>(m_videoQualityPresetCombo->itemData(index).toInt());
+        const VideoQualityValues previous{m_videoCrfSpin->value(), m_videoFpsSpin->value()};
+        if (m_videoQualityCustomChosen || videoQualityPresetFor(previous.crf, previous.fps) == RecordingQualityPreset::Custom)
+            m_customVideo = previous;
         m_videoQualityCustomChosen = preset == RecordingQualityPreset::Custom;
         if (m_videoQualityCustomChosen) {
+            if (m_customVideo) {
+                m_videoCrfSpin->setValue(m_customVideo->crf);
+                m_videoFpsSpin->setValue(m_customVideo->fps);
+            }
             // CRF and FPS live under the advanced options; open them.
             if (m_videoAdvancedToggle)
                 m_videoAdvancedToggle->setChecked(true);
@@ -1518,7 +1523,8 @@ QWidget* SettingsDialog::createInterfaceTab()
     m_visualSearchProviderCombo->addItem(TranslationManager::visualSearchGoogleLens(), QStringLiteral("google"));
     m_visualSearchProviderCombo->addItem(TranslationManager::visualSearchYandexImages(), QStringLiteral("yandex"));
     visualSearchLayout->addRow(TranslationManager::visualSearchProvider(), m_visualSearchProviderCombo);
-    QLabel *visualSearchPrivacy = new QLabel(TranslationManager::tr("visualSearchPrivacy"), visualSearchGroup);
+    QLabel *visualSearchPrivacy = new QLabel(TranslationManager::tr("visualSearchPrivacy")
+                                            + QStringLiteral(" (Uguu.se / TmpFiles.org)"), visualSearchGroup);
     visualSearchPrivacy->setWordWrap(true);
     ThemeColors::setStyleSheet(visualSearchPrivacy, "color: @muted; font-size: 12px;");
     visualSearchLayout->addRow(visualSearchPrivacy);
@@ -1675,6 +1681,9 @@ QWidget* SettingsDialog::createHotkeyTab()
     gl->addWidget(desc);
 
     m_hotkeyEdit = new QKeySequenceEdit();
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+    m_hotkeyEdit->setMaximumSequenceLength(1);
+#endif
     m_hotkeyEdit->setMinimumHeight(40);
     ThemeColors::setStyleSheet(m_hotkeyEdit, R"(
         QKeySequenceEdit {
@@ -1765,6 +1774,9 @@ QWidget* SettingsDialog::createHotkeyTab()
     QFormLayout *actionHotkeyLayout = new QFormLayout(actionGroup);
     auto makeRecordingHotkeyEdit = []() {
         auto *edit = new QKeySequenceEdit();
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+        edit->setMaximumSequenceLength(1);
+#endif
         edit->setMinimumHeight(32);
         ThemeColors::setStyleSheet(edit, R"(
             QKeySequenceEdit {
@@ -1840,6 +1852,7 @@ QWidget* SettingsDialog::createHotkeyTab()
     overlayLayout->setHorizontalSpacing(10);
     overlayLayout->setVerticalSpacing(6);
     m_overlayHotkeyEdits.clear();
+    m_overlayConflictLabels.clear();
     const auto overlayDefs = overlayShortcutDefaults();
     for (int i = 0; i < overlayDefs.size(); ++i) {
         const int row = i / 2;
@@ -1850,8 +1863,12 @@ QWidget* SettingsDialog::createHotkeyTab()
         edit->setMinimumHeight(28);
         edit->setToolTip(TranslationManager::tr("tipOverlayShortcut"));
         m_overlayHotkeyEdits.insert(overlayDefs[i].key, edit);
+        auto *warning = makeConflictLabel();
+        m_overlayConflictLabels.insert(overlayDefs[i].key, warning);
+        connect(edit, &QKeySequenceEdit::keySequenceChanged,
+                this, [this]() { updateHotkeyConflictUi(); });
         overlayLayout->addWidget(label, row, col);
-        overlayLayout->addWidget(edit, row, col + 1);
+        overlayLayout->addWidget(withConflictLabel(edit, warning), row, col + 1);
     }
     gl->addWidget(overlayGroup);
 
@@ -1875,12 +1892,44 @@ QString SettingsDialog::tessdataTargetDir() const
     return dir;
 }
 
+static bool canManageOcrLanguages(const QString &dir)
+{
+    QFileInfo info(dir);
+    while (!info.exists()) {
+        const QString parent = info.absolutePath();
+        if (info.absoluteFilePath() == parent || info.isSymLink())
+            return false;
+        info.setFile(parent);
+    }
+#ifdef Q_OS_UNIX
+    if (!info.isExecutable())
+        return false;
+#endif
+    return info.isDir() && info.isWritable();
+}
+
+bool SettingsDialog::packageOperationActive() const
+{
+    // Also cover transitions between release lookup, download and extraction.
+    return m_packageReply || m_packageExtractProcess || !m_packageOperationStatus.isEmpty()
+        || !m_activeOcrDownload.isEmpty();
+}
+
+void SettingsDialog::finishPackageOperation()
+{
+    m_packageOperationStatus.clear();
+    m_activeOcrDownload.clear();
+    refreshPackageStatus();
+    if (!m_pendingOcrDownloads.isEmpty())
+        QTimer::singleShot(0, this, &SettingsDialog::processOcrQueue);
+}
+
 void SettingsDialog::refreshPackageStatus()
 {
     if (!m_packageList)
         return;
 
-    const bool busy = m_packageReply != nullptr || !m_pendingOcrDownloads.isEmpty();
+    const bool busy = packageOperationActive() || !m_pendingOcrDownloads.isEmpty();
     const bool tesseractInstalled = QFileInfo::exists(OcrEngine::tesseractPath());
     const bool tesseractBundled = !bundledTesseractDir().isEmpty();
     const bool ffmpegBundled = !bundledFfmpegDir().isEmpty();
@@ -1909,6 +1958,8 @@ void SettingsDialog::refreshPackageStatus()
     m_packageList->setEnabled(tesseractInstalled);
 
     const QString tessDir = tessdataTargetDir();
+    const bool writable = canManageOcrLanguages(tessDir);
+    const bool canEdit = tesseractInstalled && writable && !busy;
     for (const OcrPackageDef &def : ocrPackageDefs()) {
         const QString code = QString::fromLatin1(def.code);
         const QString name = QString::fromLatin1(def.name);
@@ -1929,7 +1980,7 @@ void SettingsDialog::refreshPackageStatus()
 
         QCheckBox *selectBox = new QCheckBox(row);
         selectBox->setFixedWidth(22);
-        selectBox->setEnabled(tesseractInstalled && installed && !busy);
+        selectBox->setEnabled(canEdit && installed);
         connect(selectBox, &QCheckBox::toggled, this, [item](bool checked) {
             item->setData(Qt::UserRole + 2, checked);
         });
@@ -1945,8 +1996,8 @@ void SettingsDialog::refreshPackageStatus()
         downloadButton->setFixedWidth(78);
         deleteButton->setFixedWidth(78);
         ThemeColors::setStyleSheet(deleteButton, "color: @danger;");
-        downloadButton->setEnabled(tesseractInstalled && !busy && !installed);
-        deleteButton->setEnabled(tesseractInstalled && !busy && installed);
+        downloadButton->setEnabled(canEdit && !installed);
+        deleteButton->setEnabled(canEdit && installed);
         downloadButton->setVisible(!installed);
         connect(downloadButton, &QPushButton::clicked, this, [this, code]() { downloadOcrLanguage(code); });
         connect(deleteButton, &QPushButton::clicked, this, [this, code]() { deleteOcrLanguage(code); });
@@ -1963,35 +2014,41 @@ void SettingsDialog::refreshPackageStatus()
     if (m_packageStatusLabel) {
         m_packageStatusLabel->setText(!m_packageOperationStatus.isEmpty()
             ? m_packageOperationStatus
-            : tesseractInstalled
-            ? TranslationManager::tr("ocrPackageInstallHint")
-            : TranslationManager::tr("ocrEngineMissingHint"));
+            : !tesseractInstalled ? TranslationManager::tr("ocrEngineMissingHint")
+            : writable ? TranslationManager::tr("ocrPackageInstallHint")
+                       : TranslationManager::tr("ocrLanguageReadOnly"));
     }
-    if (m_essentialOcrButton) m_essentialOcrButton->setEnabled(tesseractInstalled && !busy);
-    if (m_deleteSelectedOcrButton) m_deleteSelectedOcrButton->setEnabled(tesseractInstalled && !busy);
+    if (m_essentialOcrButton) m_essentialOcrButton->setEnabled(canEdit);
+    if (m_deleteSelectedOcrButton) m_deleteSelectedOcrButton->setEnabled(canEdit);
 }
 
 void SettingsDialog::downloadOcrLanguage(const QString &code)
 {
-    if (code.isEmpty())
+    if (code.isEmpty() || code == m_activeOcrDownload || m_pendingOcrDownloads.contains(code))
         return;
-    if (m_packageReply || m_packageExtractProcess) {
-        if (!m_pendingOcrDownloads.contains(code))
-            m_pendingOcrDownloads.append(code);
-        refreshPackageStatus();
-        return;
-    }
+    m_pendingOcrDownloads.append(code);
+    processOcrQueue();
+}
 
+void SettingsDialog::processOcrQueue()
+{
+    if (packageOperationActive() || m_pendingOcrDownloads.isEmpty())
+        return;
+
+    const QString code = m_pendingOcrDownloads.takeFirst();
     const QString targetDir = tessdataTargetDir();
-    if (!QDir().mkpath(targetDir)) {
-        QMessageBox::warning(this, TranslationManager::errTitle(),
-                             TranslationManager::tr("packageFolderCreateFailed"));
-        return;
-    }
-
     const QString targetPath = QDir(targetDir).filePath(code + QStringLiteral(".traineddata"));
     if (QFileInfo::exists(targetPath)) {
-        refreshPackageStatus();
+        finishPackageOperation();
+        return;
+    }
+
+    const bool writable = canManageOcrLanguages(targetDir);
+    if (!writable || !QDir().mkpath(targetDir)) {
+        m_pendingOcrDownloads.clear();
+        QMessageBox::warning(this, TranslationManager::errTitle(),
+                             TranslationManager::tr(writable ? "packageFolderCreateFailed" : "ocrLanguageReadOnly"));
+        finishPackageOperation();
         return;
     }
 
@@ -2001,11 +2058,7 @@ void SettingsDialog::downloadOcrLanguage(const QString &code)
     if (expectedSha256.isEmpty() || sourceUrl.isEmpty()) {
         QMessageBox::warning(this, TranslationManager::errTitle(),
                              TranslationManager::tr("packageChecksumUnavailable"));
-        if (!m_pendingOcrDownloads.isEmpty()) {
-            const QString next = m_pendingOcrDownloads.takeFirst();
-            QTimer::singleShot(0, this, [this, next]() { downloadOcrLanguage(next); });
-        }
-        refreshPackageStatus();
+        finishPackageOperation();
         return;
     }
 
@@ -2020,7 +2073,6 @@ void SettingsDialog::downloadOcrLanguage(const QString &code)
     connect(m_packageReply, &QNetworkReply::finished, this, [this, code, targetPath, expectedSha256]() {
         QNetworkReply *reply = m_packageReply;
         m_packageReply = nullptr;
-        m_activeOcrDownload.clear();
 
         const bool networkOk = reply && reply->error() == QNetworkReply::NoError;
         const QByteArray data = networkOk ? reply->readAll() : QByteArray();
@@ -2035,35 +2087,20 @@ void SettingsDialog::downloadOcrLanguage(const QString &code)
             QMessageBox::warning(this, TranslationManager::errTitle(),
                                  TranslationManager::tr("packageChecksumMismatch"));
         } else {
-            const QString tempPath = targetPath + QStringLiteral(".download");
-            QFile file(tempPath);
-            if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate) || file.write(data) != data.size()) {
+            QSaveFile file(targetPath);
+            if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size() || !file.commit()) {
                 QMessageBox::warning(this, TranslationManager::errTitle(),
                                      TranslationManager::tr("ocrPackageWriteFailed"));
-                file.close();
-                QFile::remove(tempPath);
-            } else {
-                file.close();
-                QFile::remove(targetPath);
-                if (!QFile::rename(tempPath, targetPath)) {
-                    QFile::remove(tempPath);
-                    QMessageBox::warning(this, TranslationManager::errTitle(),
-                                         TranslationManager::tr("ocrPackageMoveFailed"));
-                }
             }
         }
-
-        if (!m_pendingOcrDownloads.isEmpty()) {
-            const QString next = m_pendingOcrDownloads.takeFirst();
-            QTimer::singleShot(0, this, [this, next]() { downloadOcrLanguage(next); });
-        }
-        refreshPackageStatus();
+        finishPackageOperation();
     });
 }
 
 void SettingsDialog::deleteOcrLanguage(const QString &code)
 {
-    if (code.isEmpty() || m_packageReply)
+    if (code.isEmpty() || packageOperationActive() || !m_pendingOcrDownloads.isEmpty()
+        || !canManageOcrLanguages(tessdataTargetDir()))
         return;
     const QString path = QDir(tessdataTargetDir()).filePath(code + QStringLiteral(".traineddata"));
     if (!QFileInfo::exists(path)) {
@@ -2079,7 +2116,7 @@ void SettingsDialog::deleteOcrLanguage(const QString &code)
 
 void SettingsDialog::onTesseractComponentAction()
 {
-    if (m_packageReply || m_packageExtractProcess)
+    if (packageOperationActive() || !m_pendingOcrDownloads.isEmpty())
         return;
     const QString dirPath = bundledTesseractDir();
     if (dirPath.isEmpty()) {
@@ -2120,7 +2157,7 @@ void SettingsDialog::downloadReleaseComponent(const QString &componentDir, const
                              TranslationManager::tr("linuxComponentsViaPackageManager"));
     return;
 #endif
-    if (m_packageReply || m_packageExtractProcess)
+    if (packageOperationActive() || !m_pendingOcrDownloads.isEmpty())
         return;
     m_packageOperationStatus = QStringLiteral("%1: %2").arg(
         statusPrefix,
@@ -2146,8 +2183,7 @@ void SettingsDialog::downloadReleaseComponent(const QString &componentDir, const
         if (!ok) {
             QMessageBox::warning(this, TranslationManager::errTitle(),
                                  TranslationManager::tr("releaseInfoFailed") + errorText);
-            m_packageOperationStatus.clear();
-            refreshPackageStatus();
+            finishPackageOperation();
             return;
         }
 
@@ -2158,8 +2194,7 @@ void SettingsDialog::downloadReleaseComponent(const QString &componentDir, const
         if (!asset.isValid()) {
             QMessageBox::warning(this, TranslationManager::errTitle(),
                                  TranslationManager::tr("portableReleaseNotFound"));
-            m_packageOperationStatus.clear();
-            refreshPackageStatus();
+            finishPackageOperation();
             return;
         }
         // The ZIP's executables are run after install, so never accept an
@@ -2167,8 +2202,7 @@ void SettingsDialog::downloadReleaseComponent(const QString &componentDir, const
         if (asset.sha256.isEmpty()) {
             QMessageBox::warning(this, TranslationManager::errTitle(),
                                  TranslationManager::tr("packageChecksumUnavailable"));
-            m_packageOperationStatus.clear();
-            refreshPackageStatus();
+            finishPackageOperation();
             return;
         }
         downloadComponentArchive(asset.url, asset.name, asset.size, asset.sha256, componentDir, exeName, statusPrefix);
@@ -2194,8 +2228,7 @@ void SettingsDialog::downloadComponentArchive(const QString &url, const QString 
                              TranslationManager::tr("componentDownloadFileOpenFailed"));
         delete m_packageDownloadFile;
         m_packageDownloadFile = nullptr;
-        m_packageOperationStatus.clear();
-        refreshPackageStatus();
+        finishPackageOperation();
         return;
     }
 
@@ -2233,8 +2266,7 @@ void SettingsDialog::downloadComponentArchive(const QString &url, const QString 
             QFile::remove(m_packageDownloadPath);
             QMessageBox::warning(this, TranslationManager::errTitle(),
                                  TranslationManager::tr("componentDownloadFailed") + errorText);
-            m_packageOperationStatus.clear();
-            refreshPackageStatus();
+            finishPackageOperation();
             return;
         }
         // Same rule as the app updater: the archive must match the release
@@ -2244,8 +2276,7 @@ void SettingsDialog::downloadComponentArchive(const QString &url, const QString 
             QFile::remove(m_packageDownloadPath);
             QMessageBox::warning(this, TranslationManager::errTitle(),
                                  TranslationManager::tr("packageChecksumMismatch"));
-            m_packageOperationStatus.clear();
-            refreshPackageStatus();
+            finishPackageOperation();
             return;
         }
         extractComponentArchive(m_packageDownloadPath, componentDir, exeName, statusPrefix);
@@ -2260,8 +2291,7 @@ void SettingsDialog::extractComponentArchive(const QString &archivePath, const Q
     Q_UNUSED(componentDir);
     Q_UNUSED(exeName);
     Q_UNUSED(statusPrefix);
-    m_packageOperationStatus.clear();
-    refreshPackageStatus();
+    finishPackageOperation();
     return;
 #endif
     if (m_packageExtractProcess)
@@ -2303,8 +2333,7 @@ void SettingsDialog::extractComponentArchive(const QString &archivePath, const Q
         m_packageExtractProcess = nullptr;
         QMessageBox::warning(this, TranslationManager::errTitle(),
                              TranslationManager::tr("ocrComponentInstallFailed"));
-        m_packageOperationStatus.clear();
-        refreshPackageStatus();
+        finishPackageOperation();
     });
     connect(m_packageExtractProcess, &QProcess::finished, this,
             [this](int exitCode, QProcess::ExitStatus status) {
@@ -2316,8 +2345,7 @@ void SettingsDialog::extractComponentArchive(const QString &archivePath, const Q
             QMessageBox::warning(this, TranslationManager::errTitle(),
                                  TranslationManager::tr("ocrComponentInstallFailed"));
         }
-        m_packageOperationStatus.clear();
-        refreshPackageStatus();
+        finishPackageOperation();
     });
     m_packageExtractProcess->start(QStringLiteral("powershell.exe"),
         {QStringLiteral("-NoProfile"),
@@ -2327,7 +2355,7 @@ void SettingsDialog::extractComponentArchive(const QString &archivePath, const Q
 
 void SettingsDialog::onFfmpegComponentAction()
 {
-    if (m_packageReply || m_packageExtractProcess)
+    if (packageOperationActive() || !m_pendingOcrDownloads.isEmpty())
         return;
     const QString dirPath = bundledFfmpegDir();
     if (dirPath.isEmpty()) {
@@ -2355,49 +2383,46 @@ void SettingsDialog::onDownloadEssentialOcr()
             continue;
         const QString code = QString::fromLatin1(def.code);
         if (!QFileInfo::exists(QDir(tessdataTargetDir()).filePath(code + QStringLiteral(".traineddata")))
-            && !m_pendingOcrDownloads.contains(code)) {
+            && code != m_activeOcrDownload && !m_pendingOcrDownloads.contains(code)) {
             m_pendingOcrDownloads.append(code);
         }
     }
-    if (!m_pendingOcrDownloads.isEmpty()) {
-        const QString next = m_pendingOcrDownloads.takeFirst();
-        downloadOcrLanguage(next);
-    }
+    processOcrQueue();
 }
 
 void SettingsDialog::onDeleteSelectedOcr()
 {
-    if (!m_packageList || m_packageReply)
+    const QString dir = tessdataTargetDir();
+    if (!m_packageList || packageOperationActive() || !m_pendingOcrDownloads.isEmpty()
+        || !canManageOcrLanguages(dir))
         return;
+    bool failed = false;
     for (int i = 0; i < m_packageList->count(); ++i) {
         QListWidgetItem *item = m_packageList->item(i);
         if (!item || !item->data(Qt::UserRole + 2).toBool())
             continue;
         const QString code = item->data(Qt::UserRole).toString();
-        const QString path = QDir(tessdataTargetDir()).filePath(code + QStringLiteral(".traineddata"));
-        if (QFileInfo::exists(path))
-            QFile::remove(path);
+        const QString path = QDir(dir).filePath(code + QStringLiteral(".traineddata"));
+        if (QFileInfo::exists(path) && !QFile::remove(path))
+            failed = true;
     }
+    if (failed)
+        QMessageBox::warning(this, TranslationManager::errTitle(), TranslationManager::tr("ocrPackageDeleteFailed"));
     refreshPackageStatus();
 }
 
 void SettingsDialog::loadSettings()
 {
+    m_importedAnnotationStyle.clear();
     QString defPath = ComponentPaths::defaultSaveDirectory();
 
     m_savePathEdit->setText(m_settings->value("savePath", defPath).toString());
     if (m_screenshotPathEdit)
-        m_screenshotPathEdit->setText(m_settings->contains("screenshotSavePath")
-            ? m_settings->value("screenshotSavePath").toString()
-            : QDir(defPath).filePath(QStringLiteral("Screenshots")));
+        m_screenshotPathEdit->setText(ComponentPaths::outputPreference(*m_settings, ComponentPaths::Output::Screenshot));
     if (m_gifPathEdit)
-        m_gifPathEdit->setText(m_settings->contains("gifSavePath")
-            ? m_settings->value("gifSavePath").toString()
-            : QDir(defPath).filePath(QStringLiteral("GIFs")));
+        m_gifPathEdit->setText(ComponentPaths::outputPreference(*m_settings, ComponentPaths::Output::Gif));
     if (m_videoPathEdit)
-        m_videoPathEdit->setText(m_settings->contains("videoSavePath")
-            ? m_settings->value("videoSavePath").toString()
-            : ComponentPaths::defaultVideoDirectory());
+        m_videoPathEdit->setText(ComponentPaths::outputPreference(*m_settings, ComponentPaths::Output::Video));
     m_filenamePatternEdit->setText(m_settings->value("filenamePattern", "Screenshot_%Y-%M-%D_%h-%m-%s").toString());
     onFilenamePatternChanged(m_filenamePatternEdit->text());
 
@@ -2472,6 +2497,8 @@ void SettingsDialog::loadSettings()
 
     // Moves untouched pre-preset defaults to Balanced (see the policy) and
     // keeps a chosen "Custom".
+    m_customGif = savedCustomGif(*m_settings);
+    m_customVideo = savedCustomVideo(*m_settings);
     m_gifQualityCustomChosen = loadGifQualityPreset(*m_settings) == RecordingQualityPreset::Custom;
     m_videoQualityCustomChosen = loadVideoQualityPreset(*m_settings) == RecordingQualityPreset::Custom;
     if (m_recordingFpsSpin)
@@ -2484,18 +2511,8 @@ void SettingsDialog::loadSettings()
         if (idx < 0) idx = 0;
         m_recordingLoopCombo->setCurrentIndex(idx);
     }
-    if (m_gifSizePresetCombo) {
-        const int maxSide = m_settings->value("recordingMaxSide", DefaultGifMaxSide).toInt();
-        int idx = m_gifSizePresetCombo->findData(maxSide);
-        if (idx < 0 && maxSide > 0) {
-            // A value set outside the dialog stays selectable as is.
-            m_gifSizePresetCombo->addItem(QStringLiteral("%1 px").arg(maxSide), maxSide);
-            idx = m_gifSizePresetCombo->count() - 1;
-        }
-        if (idx < 0) idx = m_gifSizePresetCombo->findData(DefaultGifMaxSide);
-        if (idx < 0) idx = 0;
-        m_gifSizePresetCombo->setCurrentIndex(idx);
-    }
+    if (m_gifSizePresetCombo)
+        selectGifMaxSide(m_gifSizePresetCombo, m_settings->value("recordingMaxSide", DefaultGifMaxSide).toInt());
     if (m_recordingStartDelaySpin)
         m_recordingStartDelaySpin->setValue(m_settings->value("recordingStartDelaySeconds", 0).toInt());
     if (m_recordingCopyToClipboardCheck)
@@ -2533,11 +2550,9 @@ void SettingsDialog::loadSettings()
         m_videoMicrophoneVolumeSlider->setValue(m_settings->value("videoMicrophoneVolume", 80).toInt());
     if (m_videoMicrophoneVolumeSpin)
         m_videoMicrophoneVolumeSpin->setValue(m_settings->value("videoMicrophoneVolume", 80).toInt());
-    if (m_videoMicrophoneDeviceCombo) {
-        int idx = m_videoMicrophoneDeviceCombo->findData(m_settings->value("videoMicrophoneDevice", "default").toString());
-        if (idx < 0) idx = 0;
-        m_videoMicrophoneDeviceCombo->setCurrentIndex(idx);
-    }
+    if (m_videoMicrophoneDeviceCombo)
+        MicrophoneSelector::select(m_videoMicrophoneDeviceCombo,
+                                   m_settings->value("videoMicrophoneDevice", "default").toString());
 
     bool jpeg = (fmt == "JPEG");
     m_qualitySlider->setEnabled(jpeg);
@@ -2633,8 +2648,13 @@ void SettingsDialog::loadSettings()
             static_cast<UINT>(m_settings->value("windowCaptureHotkeyVKey", defaultWindowCaptureVirtualKey()).toUInt())));
     for (const auto &def : overlayShortcutDefaults()) {
         if (QKeySequenceEdit *edit = m_overlayHotkeyEdits.value(def.key, nullptr)) {
-            edit->setKeySequence(QKeySequence(m_settings->value(QStringLiteral("overlayShortcut/%1").arg(def.key),
-                                                                def.defaultSequence).toString()));
+            const QKeySequence saved(m_settings->value(QStringLiteral("overlayShortcut/%1").arg(def.key),
+                                                       def.defaultSequence).toString());
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+            // Keep invalid legacy sequences visible for correction instead of truncating them.
+            edit->setMaximumSequenceLength(qMax(1, saved.count()));
+#endif
+            edit->setKeySequence(saved);
         }
     }
     m_hotkeyStatusLabel->setText(TranslationManager::hotkeyValid());
@@ -2710,26 +2730,54 @@ bool SettingsDialog::updateHotkeyConflictUi()
         entries.append(SettingsHotkeyEntry{field.id, {mod, vk}});
     }
 
-    const QHash<int, int> conflicts = settingsHotkeyConflicts(entries);
+    auto showWarning = [](QKeySequenceEdit *edit, QLabel *label, const QString &message) {
+        const bool warning = !message.isEmpty();
+        label->setText(message);
+        label->setVisible(warning);
+        if (edit->property("hotkeyConflict").toBool() != warning) {
+            edit->setProperty("hotkeyConflict", warning);
+            edit->style()->unpolish(edit);
+            edit->style()->polish(edit);
+        }
+    };
+    const auto conflicts = settingsHotkeyConflicts(entries);
     for (const GlobalHotkeyField &field : m_globalHotkeyFields) {
-        const bool conflicting = conflicts.contains(field.id);
-        if (conflicting) {
-            const int otherId = conflicts.value(field.id);
-            QString otherName;
+        QString message;
+        if (conflicts.contains(field.id)) {
             for (const GlobalHotkeyField &other : m_globalHotkeyFields) {
-                if (other.id == otherId)
-                    otherName = other.name;
+                if (other.id == conflicts.value(field.id)) {
+                    message = TranslationManager::hotkeyConflictWith().arg(other.name);
+                    break;
+                }
             }
-            field.conflictLabel->setText(TranslationManager::hotkeyConflictWith().arg(otherName));
         }
-        field.conflictLabel->setVisible(conflicting);
-        if (field.edit->property("hotkeyConflict").toBool() != conflicting) {
-            field.edit->setProperty("hotkeyConflict", conflicting);
-            field.edit->style()->unpolish(field.edit);
-            field.edit->style()->polish(field.edit);
-        }
+        showWarning(field.edit, field.conflictLabel, message);
     }
-    return !conflicts.isEmpty();
+
+    // Overlay shortcuts have their own scope and match exactly one key event.
+    const auto defs = overlayShortcutDefaults();
+    QList<QKeySequence> shortcuts;
+    for (const auto &def : defs) {
+        auto *edit = m_overlayHotkeyEdits.value(def.key);
+        shortcuts.append(edit ? edit->keySequence() : QKeySequence());
+    }
+    const auto duplicates = overlayShortcutConflicts(shortcuts);
+    bool invalid = false;
+    for (int i = 0; i < defs.size(); ++i) {
+        const auto &key = defs[i].key;
+        auto *edit = m_overlayHotkeyEdits.value(key);
+        if (!edit)
+            continue;
+        QString message;
+        if (!validOverlayShortcut(shortcuts[i])) {
+            invalid = true;
+            message = TranslationManager::errInvalidHotkey();
+        } else if (duplicates.contains(i)) {
+            message = TranslationManager::hotkeyConflictWith().arg(defs[duplicates.value(i)].label);
+        }
+        showWarning(edit, m_overlayConflictLabels.value(key), message);
+    }
+    return invalid || !conflicts.isEmpty() || !duplicates.isEmpty();
 }
 
 void SettingsDialog::onDisableWindowsPrintScreenSnipping()
@@ -2908,6 +2956,12 @@ void SettingsDialog::onSave()
         QMessageBox::warning(this, TranslationManager::errInvalidHotkeyTitle(), TranslationManager::errInvalidHotkey());
         return;
     }
+    for (auto *edit : std::as_const(m_overlayHotkeyEdits)) {
+        if (!validOverlayShortcut(edit->keySequence())) {
+            QMessageBox::warning(this, TranslationManager::errInvalidHotkeyTitle(), TranslationManager::errInvalidHotkey());
+            return;
+        }
+    }
     // Two EShot actions on one key would fail (Windows) or silently drop one
     // grab (X11); the fields already show which ones collide.
     if (updateHotkeyConflictUi()) {
@@ -2960,8 +3014,7 @@ void SettingsDialog::onSave()
     // The Run key starts EShot only when the elevated task does not.
     const bool wantRunKey = wantAutoStart && !wantElevated;
     const bool hadRunKey = m_loadedAutoStart && !m_loadedRunElevated;
-    if ((wantRunKey != hadRunKey || (wantRunKey && autoStartEntryTargetsOtherCopy()))
-        && !setAutoStartEnabled(wantRunKey)) {
+    if (wantRunKey != hadRunKey && !setAutoStartEnabled(wantRunKey)) {
         QMessageBox::warning(this, TranslationManager::errTitle(),
                              TranslationManager::autoStartSaveFailed());
         return;
@@ -3005,95 +3058,30 @@ void SettingsDialog::onSave()
         }
 #endif
     }
-    if (captureHotkeyChanged && !HotkeyManager::instance().reRegisterCaptureHotkey(newMod, newVKey)) {
-        // Name the refused key; "invalid hotkey" would be misleading here.
-        QMessageBox::warning(
-            this,
-            TranslationManager::errInvalidHotkeyTitle(),
-            HotkeyManager::shortcutText(newMod, newVKey) + QStringLiteral("\n\n") + TranslationManager::hotkeyMayBeInUse());
-        m_hotkeyEdit->setKeySequence(win32ToKeySequence(
-            HotkeyManager::instance().captureModifiers(),
-            HotkeyManager::instance().captureVirtualKey()));
+    QList<HotkeyBinding> changes;
+    if (captureHotkeyChanged)
+        changes.append({HotkeyManager::HOTKEY_CAPTURE, newMod, newVKey});
+    if (recordingHotkeysChanged) {
+        changes.append({HotkeyManager::HOTKEY_RECORDING_PAUSE, pauseMod, pauseVKey});
+        changes.append({HotkeyManager::HOTKEY_RECORDING_STOP, stopMod, stopVKey});
+        changes.append({HotkeyManager::HOTKEY_RECORDING_CANCEL, cancelMod, cancelVKey});
+    }
+    if (actionHotkeysChanged) {
+        changes.append({HotkeyManager::HOTKEY_INSTANT_CAPTURE, instantMod, instantVKey});
+        changes.append({HotkeyManager::HOTKEY_GIF_CAPTURE, gifMod, gifVKey});
+        changes.append({HotkeyManager::HOTKEY_VIDEO_CAPTURE, videoMod, videoVKey});
+        changes.append({HotkeyManager::HOTKEY_WINDOW_CAPTURE, windowMod, windowVKey});
+    }
+    if (screenHotkeyChanged)
+        changes.append({HotkeyManager::HOTKEY_SCREEN_CAPTURE, screenMod, screenVKey});
+    if (lastRegionHotkeyChanged)
+        changes.append({HotkeyManager::HOTKEY_LAST_REGION_CAPTURE, lastRegionMod, lastRegionVKey});
+    const QString rejected = HotkeyManager::instance().applyHotkeyChanges(changes);
+    if (!rejected.isEmpty()) {
+        QMessageBox::warning(this, TranslationManager::errInvalidHotkeyTitle(),
+                             rejected + QStringLiteral("\n\n") + TranslationManager::hotkeyMayBeInUse());
         return;
     }
-
-    // Hotkeys are applied one group at a time. If a later group is refused,
-    // restore the earlier groups so the live keys keep matching the settings.
-    auto rollBackCapture = [&]() {
-        if (captureHotkeyChanged)
-            HotkeyManager::instance().reRegisterCaptureHotkey(oldCaptureMod, oldCaptureVKey);
-    };
-    if (recordingHotkeysChanged && !HotkeyManager::instance().reRegisterRecordingHotkeys(pauseMod, pauseVKey, stopMod, stopVKey, cancelMod, cancelVKey)) {
-        QMessageBox::warning(
-            this,
-            TranslationManager::errInvalidHotkeyTitle(),
-            TranslationManager::errInvalidHotkey() + QStringLiteral("\n\n") + TranslationManager::recordingHotkeyMayBeInUse());
-        rollBackCapture();
-        return;
-    }
-
-    if (actionHotkeysChanged && !HotkeyManager::instance().reRegisterActionHotkeys(
-            instantMod, instantVKey, gifMod, gifVKey, videoMod, videoVKey,
-            windowMod, windowVKey)) {
-        QMessageBox::warning(
-            this,
-            TranslationManager::errInvalidHotkeyTitle(),
-            TranslationManager::errInvalidHotkey() + QStringLiteral("\n\n") + TranslationManager::directCaptureHotkeyMayBeInUse());
-        rollBackCapture();
-        if (recordingHotkeysChanged) {
-            const SettingsHotkeyDefinition pause = storedRecordingHotkey(*m_settings, RecordingHotkeyAction::Pause);
-            const SettingsHotkeyDefinition stop = storedRecordingHotkey(*m_settings, RecordingHotkeyAction::Stop);
-            const SettingsHotkeyDefinition cancel = storedRecordingHotkey(*m_settings, RecordingHotkeyAction::Cancel);
-            HotkeyManager::instance().reRegisterRecordingHotkeys(
-                pause.modifiers, pause.virtualKey, stop.modifiers, stop.virtualKey,
-                cancel.modifiers, cancel.virtualKey);
-        }
-        return;
-    }
-
-    // Optional keys: if either is rejected, put both back to their stored values.
-    QString rejectedOptionalHotkey;
-    if (screenHotkeyChanged
-        && !HotkeyManager::instance().reRegisterOptionalHotkey(HotkeyManager::HOTKEY_SCREEN_CAPTURE, screenMod, screenVKey)) {
-        rejectedOptionalHotkey = HotkeyManager::shortcutText(screenMod, screenVKey);
-    } else if (lastRegionHotkeyChanged
-        && !HotkeyManager::instance().reRegisterOptionalHotkey(HotkeyManager::HOTKEY_LAST_REGION_CAPTURE, lastRegionMod, lastRegionVKey)) {
-        rejectedOptionalHotkey = HotkeyManager::shortcutText(lastRegionMod, lastRegionVKey);
-        if (screenHotkeyChanged) {
-            HotkeyManager::instance().reRegisterOptionalHotkey(HotkeyManager::HOTKEY_SCREEN_CAPTURE,
-                static_cast<UINT>(m_settings->value("screenCaptureHotkeyModifiers", 0).toUInt()),
-                static_cast<UINT>(m_settings->value("screenCaptureHotkeyVKey", 0).toUInt()));
-        }
-    }
-    if (!rejectedOptionalHotkey.isEmpty()) {
-        QMessageBox::warning(
-            this,
-            TranslationManager::errInvalidHotkeyTitle(),
-            rejectedOptionalHotkey + QStringLiteral("\n\n")
-                + TranslationManager::directCaptureHotkeyMayBeInUse());
-        rollBackCapture();
-        if (recordingHotkeysChanged) {
-            const SettingsHotkeyDefinition pause = storedRecordingHotkey(*m_settings, RecordingHotkeyAction::Pause);
-            const SettingsHotkeyDefinition stop = storedRecordingHotkey(*m_settings, RecordingHotkeyAction::Stop);
-            const SettingsHotkeyDefinition cancel = storedRecordingHotkey(*m_settings, RecordingHotkeyAction::Cancel);
-            HotkeyManager::instance().reRegisterRecordingHotkeys(
-                pause.modifiers, pause.virtualKey, stop.modifiers, stop.virtualKey,
-                cancel.modifiers, cancel.virtualKey);
-        }
-        if (actionHotkeysChanged) {
-            auto stored = [this](const char *key, UINT fallback = 0) {
-                return static_cast<UINT>(m_settings->value(key, fallback).toUInt());
-            };
-            HotkeyManager::instance().reRegisterActionHotkeys(
-                stored("instantCaptureHotkeyModifiers"), stored("instantCaptureHotkeyVKey"),
-                stored("gifCaptureHotkeyModifiers"), stored("gifCaptureHotkeyVKey"),
-                stored("videoCaptureHotkeyModifiers"), stored("videoCaptureHotkeyVKey"),
-                stored("windowCaptureHotkeyModifiers", defaultWindowCaptureModifiers()),
-                stored("windowCaptureHotkeyVKey", defaultWindowCaptureVirtualKey()));
-        }
-        return;
-    }
-
 
     // Save language
     QString newLang = m_langCombo->currentData().toString();
@@ -3125,6 +3113,8 @@ void SettingsDialog::onSave()
     m_rememberSettingsWindowSizeEnabled = m_rememberSettingsWindowSizeCheck
         && m_rememberSettingsWindowSizeCheck->isChecked();
     m_settings->setValue("rememberSettingsWindowSize", m_rememberSettingsWindowSizeEnabled);
+    for (auto it = m_importedAnnotationStyle.cbegin(); it != m_importedAnnotationStyle.cend(); ++it)
+        m_settings->setValue(it.key(), it.value());
     if (m_importedUploadProvider.isValid())
         m_settings->setValue("uploadProvider", m_importedUploadProvider.toInt());
     if (m_rememberSettingsWindowSizeEnabled)
@@ -3219,6 +3209,14 @@ void SettingsDialog::onSave()
         m_settings->setValue("videoRecordingMaxSeconds", m_videoMaxSecSpin->value());
     if (m_videoCrfSpin)
         m_settings->setValue("videoRecordingCrf", m_videoCrfSpin->value());
+    if (m_gifQualityPresetCombo->currentData().toInt() == int(RecordingQualityPreset::Custom))
+        m_customGif = GifQualityValues{m_gifSizePresetCombo->currentData().toInt(), m_recordingFpsSpin->value()};
+    if (m_videoQualityPresetCombo->currentData().toInt() == int(RecordingQualityPreset::Custom))
+        m_customVideo = VideoQualityValues{m_videoCrfSpin->value(), m_videoFpsSpin->value()};
+    if (m_customGif)
+        rememberCustomGif(*m_settings, *m_customGif);
+    if (m_customVideo)
+        rememberCustomVideo(*m_settings, *m_customVideo);
     if (m_gifQualityPresetCombo)
         m_settings->setValue("gifQualityPreset", recordingQualityPresetKey(
             static_cast<RecordingQualityPreset>(m_gifQualityPresetCombo->currentData().toInt())));
@@ -3263,8 +3261,30 @@ void SettingsDialog::onReset()
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes) {
         // The elevated start task lives outside QSettings; remove it too, or
         // EShot keeps starting elevated while Settings shows the option off.
-        if (WindowsElevatedStartup::isSupported() && m_settings->value("runElevated", false).toBool())
-            WindowsElevatedStartup::configure(false, false);
+        if (WindowsElevatedStartup::isSupported() && m_settings->value("runElevated", false).toBool()
+            && !WindowsElevatedStartup::configure(false, false)) {
+            QMessageBox::warning(this, TranslationManager::errTitle(), TranslationManager::tr("runElevatedFailed"));
+            return;
+        }
+        const auto pause = platformDefaultRecordingHotkey(RecordingHotkeyAction::Pause);
+        const auto stop = platformDefaultRecordingHotkey(RecordingHotkeyAction::Stop);
+        const auto cancel = platformDefaultRecordingHotkey(RecordingHotkeyAction::Cancel);
+        const QString rejected = HotkeyManager::instance().applyHotkeyChanges({
+            {HotkeyManager::HOTKEY_CAPTURE, 0, VK_SNAPSHOT},
+            {HotkeyManager::HOTKEY_RECORDING_PAUSE, pause.modifiers, pause.virtualKey},
+            {HotkeyManager::HOTKEY_RECORDING_STOP, stop.modifiers, stop.virtualKey},
+            {HotkeyManager::HOTKEY_RECORDING_CANCEL, cancel.modifiers, cancel.virtualKey},
+            {HotkeyManager::HOTKEY_INSTANT_CAPTURE, 0, 0},
+            {HotkeyManager::HOTKEY_GIF_CAPTURE, 0, 0},
+            {HotkeyManager::HOTKEY_VIDEO_CAPTURE, 0, 0},
+            {HotkeyManager::HOTKEY_WINDOW_CAPTURE, defaultWindowCaptureModifiers(), defaultWindowCaptureVirtualKey()},
+            {HotkeyManager::HOTKEY_SCREEN_CAPTURE, 0, 0},
+            {HotkeyManager::HOTKEY_LAST_REGION_CAPTURE, 0, 0}});
+        if (!rejected.isEmpty()) {
+            QMessageBox::warning(this, TranslationManager::errInvalidHotkeyTitle(),
+                                 rejected + QStringLiteral("\n\n") + TranslationManager::hotkeyMayBeInUse());
+            return;
+        }
         // Reset the preferences, not the first-run setup state.
         QHash<QString, QVariant> keep;
         for (const QString &key : {QStringLiteral("wizardCompleted"),
@@ -3277,20 +3297,6 @@ void SettingsDialog::onReset()
             m_settings->setValue(it.key(), it.value());
         m_settings->sync();
         m_loadedRunElevated = false;
-        // clear() wiped the hotkey config; re-register every group with its
-        // defaults so the live keys match what the dialog now shows.
-        HotkeyManager::instance().reRegisterCaptureHotkey(0, VK_SNAPSHOT);
-        const SettingsHotkeyDefinition pause = platformDefaultRecordingHotkey(RecordingHotkeyAction::Pause);
-        const SettingsHotkeyDefinition stop = platformDefaultRecordingHotkey(RecordingHotkeyAction::Stop);
-        const SettingsHotkeyDefinition cancel = platformDefaultRecordingHotkey(RecordingHotkeyAction::Cancel);
-        HotkeyManager::instance().reRegisterRecordingHotkeys(
-            pause.modifiers, pause.virtualKey, stop.modifiers, stop.virtualKey,
-            cancel.modifiers, cancel.virtualKey);
-        HotkeyManager::instance().reRegisterActionHotkeys(
-            0, 0, 0, 0, 0, 0,
-            defaultWindowCaptureModifiers(), defaultWindowCaptureVirtualKey());
-        HotkeyManager::instance().reRegisterOptionalHotkey(HotkeyManager::HOTKEY_SCREEN_CAPTURE, 0, 0);
-        HotkeyManager::instance().reRegisterOptionalHotkey(HotkeyManager::HOTKEY_LAST_REGION_CAPTURE, 0, 0);
         TranslationManager::init();
         loadSettings();
         // loadSettings() sets the theme boxes with their signals blocked.
@@ -3306,6 +3312,7 @@ void SettingsDialog::onExportSettings()
     if (path.isEmpty()) return;
 
     QJsonObject obj;
+    obj["annotationStyle"] = AnnotationPreferences::toJson(*m_settings, m_importedAnnotationStyle);
     obj["language"] = m_langCombo->currentData().toString();
     obj["savePath"] = m_savePathEdit->text();
     obj["screenshotSavePath"] = m_screenshotPathEdit ? m_screenshotPathEdit->text() : QString();
@@ -3429,12 +3436,14 @@ void SettingsDialog::onExportSettings()
         : microphoneAudio ? QStringLiteral("microphone")
         : QStringLiteral("none");
 
-    QFile file(path);
-    if (file.open(QIODevice::WriteOnly)) {
-        file.write(QJsonDocument(obj).toJson());
-        file.close();
-        QMessageBox::information(this, TranslationManager::exportSettings(), TranslationManager::exportSuccess());
+    const QByteArray data = QJsonDocument(obj).toJson();
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size() || !file.commit()) {
+        QMessageBox::warning(this, TranslationManager::errTitle(),
+                             TranslationManager::tr("errSaveFile") + QDir::toNativeSeparators(path));
+        return;
     }
+    QMessageBox::information(this, TranslationManager::exportSettings(), TranslationManager::exportSuccess());
 }
 
 void SettingsDialog::onImportSettings()
@@ -3460,6 +3469,19 @@ void SettingsDialog::onImportSettings()
 
     QJsonObject obj = doc.object();
 
+    const auto shortcuts = obj.value("overlayShortcuts").toObject();
+    for (auto it = shortcuts.begin(); it != shortcuts.end(); ++it) {
+        if (!m_overlayHotkeyEdits.contains(it.key()))
+            continue;
+        const QKeySequence seq(it.value().toString());
+        if (!it.value().isString() || (!it.value().toString().isEmpty() && seq.isEmpty())
+            || !validOverlayShortcut(seq)) {
+            QMessageBox::warning(this, TranslationManager::errInvalidHotkeyTitle(), TranslationManager::errInvalidHotkey());
+            return;
+        }
+    }
+
+    m_importedAnnotationStyle = AnnotationPreferences::validated(obj.value("annotationStyle").toObject());
     if (obj.contains("language")) {
         int li = m_langCombo->findData(obj["language"].toString());
         if (li >= 0) m_langCombo->setCurrentIndex(li);
@@ -3559,15 +3581,14 @@ void SettingsDialog::onImportSettings()
     importHotkey("screenCaptureHotkeyModifiers", "screenCaptureHotkeyVKey", m_screenCaptureHotkeyEdit);
     importHotkey("lastRegionHotkeyModifiers", "lastRegionHotkeyVKey", m_lastRegionHotkeyEdit);
     if (obj.contains("uploadProvider"))
-        m_importedUploadProvider = obj["uploadProvider"].toInt();
+        m_importedUploadProvider = obj["uploadProvider"].toInt(-1);
     if (obj.contains("visualSearchProvider") && m_visualSearchProviderCombo) {
         const int index = m_visualSearchProviderCombo->findData(obj["visualSearchProvider"].toString());
         if (index >= 0) m_visualSearchProviderCombo->setCurrentIndex(index);
     }
     if (obj.contains("rememberSettingsWindowSize") && m_rememberSettingsWindowSizeCheck)
         m_rememberSettingsWindowSizeCheck->setChecked(obj["rememberSettingsWindowSize"].toBool());
-    if (obj.contains("overlayShortcuts") && obj["overlayShortcuts"].isObject()) {
-        const QJsonObject shortcuts = obj["overlayShortcuts"].toObject();
+    if (!shortcuts.isEmpty()) {
         for (auto it = m_overlayHotkeyEdits.begin(); it != m_overlayHotkeyEdits.end(); ++it) {
             if (it.value() && shortcuts.contains(it.key()))
                 it.value()->setKeySequence(QKeySequence(shortcuts[it.key()].toString()));
@@ -3582,12 +3603,8 @@ void SettingsDialog::onImportSettings()
         if (idx < 0) idx = 0;
         m_recordingLoopCombo->setCurrentIndex(idx);
     }
-    if (m_gifSizePresetCombo && obj.contains("recordingMaxSide")) {
-        int idx = m_gifSizePresetCombo->findData(obj["recordingMaxSide"].toInt());
-        if (idx < 0) idx = m_gifSizePresetCombo->findData(1280);
-        if (idx < 0) idx = 0;
-        m_gifSizePresetCombo->setCurrentIndex(idx);
-    }
+    if (m_gifSizePresetCombo && obj.contains("recordingMaxSide"))
+        selectGifMaxSide(m_gifSizePresetCombo, obj["recordingMaxSide"].toInt());
     if (m_recordingStartDelaySpin && obj.contains("recordingStartDelaySeconds"))
         m_recordingStartDelaySpin->setValue(obj["recordingStartDelaySeconds"].toInt());
     if (m_videoFpsSpin && obj.contains("videoRecordingFps"))
@@ -3636,9 +3653,7 @@ void SettingsDialog::onImportSettings()
     if (m_videoMicrophoneVolumeSlider && obj.contains("videoMicrophoneVolume"))
         m_videoMicrophoneVolumeSlider->setValue(obj["videoMicrophoneVolume"].toInt());
     if (m_videoMicrophoneDeviceCombo && obj.contains("videoMicrophoneDevice")) {
-        int idx = m_videoMicrophoneDeviceCombo->findData(obj["videoMicrophoneDevice"].toString());
-        if (idx < 0) idx = 0;
-        m_videoMicrophoneDeviceCombo->setCurrentIndex(idx);
+        MicrophoneSelector::select(m_videoMicrophoneDeviceCombo, obj["videoMicrophoneDevice"].toString());
     } else if (obj.contains("videoAudioMode")) {
         const QString mode = obj["videoAudioMode"].toString();
         if (m_videoDesktopAudioCheck)

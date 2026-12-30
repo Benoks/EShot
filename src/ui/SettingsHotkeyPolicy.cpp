@@ -25,6 +25,31 @@ QHash<int, int> settingsHotkeyConflicts(const QList<SettingsHotkeyEntry> &entrie
     return conflicts;
 }
 
+bool validOverlayShortcut(const QKeySequence &seq)
+{
+    if (seq.isEmpty())
+        return true; // Explicitly disabled.
+    if (seq.count() != 1)
+        return false;
+    const auto key = seq[0].key();
+    return key != Qt::Key_unknown && key != Qt::Key_Control && key != Qt::Key_Shift
+        && key != Qt::Key_Alt && key != Qt::Key_Meta
+        && !(seq[0].keyboardModifiers() & (Qt::KeypadModifier | Qt::GroupSwitchModifier));
+}
+
+QHash<int, int> overlayShortcutConflicts(const QList<QKeySequence> &shortcuts)
+{
+    QList<SettingsHotkeyEntry> entries;
+    for (int i = 0; i < shortcuts.size(); ++i) {
+        const auto &seq = shortcuts[i];
+        if (!seq.isEmpty() && validOverlayShortcut(seq)) {
+            const auto chord = seq[0];
+            entries.append(SettingsHotkeyEntry{i, {quint32(chord.keyboardModifiers()), quint32(chord.key())}});
+        }
+    }
+    return settingsHotkeyConflicts(entries);
+}
+
 SettingsHotkeyDefinition defaultRecordingHotkey(RecordingHotkeyAction action, bool windows)
 {
     if (windows) {

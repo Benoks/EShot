@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(EShot VERSION 5.0.1 LANGUAGES CXX)
+project(EShot VERSION 5.1.0 LANGUAGES CXX)
 
 include(CTest)
 
@@ -78,6 +78,7 @@ set(SOURCES
     src/capture/WindowSnapPolicy.cpp
     src/capture/WindowsWindowProvider.cpp
     src/capture/WindowsScreenGrab.cpp
+    src/capture/AnnotationTextEdit.cpp
     src/capture/CaptureOverlay.cpp
     src/capture/PinnedWindow.cpp
     src/annotation/AnnotationEngine.cpp
@@ -166,6 +167,8 @@ set(HEADERS
     src/core/UpdateManager.h
     src/core/NotificationFolderOpener.h
     src/core/DebouncedSettingsWriter.h
+    src/core/HotkeyTransaction.h
+    src/core/TemporaryImage.h
     src/capture/CaptureGeometry.h
     src/capture/CaptureScreenImage.h
     src/capture/CaptureScreenViews.h
@@ -173,6 +176,10 @@ set(HEADERS
     src/capture/WindowSnapPolicy.h
     src/capture/WindowsWindowProvider.h
     src/capture/WindowsScreenGrab.h
+    src/capture/ScreenshotFile.h
+    src/annotation/TextAnnotationPaint.h
+    src/capture/AnnotationTextEdit.h
+    src/capture/TextStyleSettings.h
     src/capture/CaptureOverlay.h
     src/capture/PinnedWindow.h
     src/annotation/AnnotationEngine.h
@@ -183,6 +190,7 @@ set(HEADERS
     src/ui/ApplicationTheme.h
     src/ui/ThemeColors.h
     src/ui/OverlayPanelStyle.h
+    src/ui/MicrophoneSelector.h
     src/ui/SettingsDialog.h
     src/ui/SettingsHotkeyPolicy.h
     src/ui/SettingsLayoutPolicy.h
@@ -349,6 +357,27 @@ if(BUILD_TESTING)
         target_link_libraries(${target} PRIVATE ${ARG_LIBS} Qt6::Test)
         add_test(NAME ${test_name} COMMAND ${target})
     endfunction()
+
+    eshot_add_test(eshot_capture_preferences_tests capture_preferences
+        SOURCES
+            tests/CapturePreferencesTests.cpp
+            src/core/ComponentPaths.cpp
+        LIBS Qt6::Core Qt6::Gui Qt6::Widgets
+    )
+    set_tests_properties(capture_preferences PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+    eshot_add_test(eshot_annotation_ui_tests annotation_ui
+        SOURCES
+            tests/AnnotationUiTests.cpp
+            src/capture/PinnedWindow.cpp
+            src/capture/CaptureInteractionPolicy.cpp
+            src/capture/AnnotationTextEdit.cpp
+            src/annotation/AnnotationEngine.cpp
+            src/annotation/CounterGeometry.cpp
+            src/annotation/ImageEffects.cpp
+        LIBS Qt6::Core Qt6::Gui Qt6::Widgets
+    )
+    set_tests_properties(annotation_ui PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
     eshot_add_test(eshot_annotation_engine_tests annotation_engine
         SOURCES
@@ -588,7 +617,7 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/SettingsHotkeyPolicyTests.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/ui/SettingsHotkeyPolicy.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/src/ui/SettingsHotkeyPolicy.h
-        LIBS Qt6::Core
+        LIBS Qt6::Core Qt6::Gui
     )
 
     eshot_add_test(eshot_application_theme_tests application_theme
@@ -723,6 +752,29 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/src/core/LinuxDependencySelection.h
         LIBS Qt6::Core
     )
+
+    eshot_add_test(eshot_upload_dialog_tests upload_dialog
+        SOURCES
+            tests/UploadDialogTests.cpp
+            src/ui/UploadDialog.cpp
+            src/ui/UploadDialog.h
+            src/ui/ThemeColors.cpp
+            src/core/UploadHistory.cpp
+            src/core/ImageUploader.h
+        LIBS Qt6::Core Qt6::Gui Qt6::Widgets
+    )
+    set_tests_properties(upload_dialog PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+    eshot_add_test(eshot_ocr_engine_tests ocr_engine
+        SOURCES
+            tests/OcrEngineTests.cpp
+            src/core/OcrEngine.cpp
+            src/core/OcrEngine.h
+            src/core/OcrLanguageSelector.cpp
+            src/core/ComponentPaths.cpp
+        LIBS Qt6::Core Qt6::Gui
+    )
+    set_tests_properties(ocr_engine PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
     eshot_add_test(eshot_ocr_language_selector_tests ocr_language_selector
         SOURCES

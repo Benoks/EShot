@@ -40,6 +40,11 @@
   <url type="homepage">https://github.com/Benoks/EShot</url>
   <url type="bugtracker">https://github.com/Benoks/EShot/issues</url>
   <releases>
+    <release version="5.1.0" date="2026-12-30">
+      <description>
+        <p>Hold Ctrl when starting a selection to copy on release, or hold Space to move it while dragging. Preview text styles, reuse recent colours and save screenshots in a different format. Fixes arrow rendering and improves drawing, recording, OCR and uploads.</p>
+      </description>
+    </release>
     <release version="5.0.1" date="2026-12-01">
       <description>
         <p>Fixes Wayland recording at fractional display scales and blurry screenshots at fractional scales on KDE Plasma.</p>

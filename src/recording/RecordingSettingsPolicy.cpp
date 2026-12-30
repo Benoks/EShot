@@ -160,7 +160,8 @@ RecordingQualityPreset loadGifQualityPreset(QSettings &settings)
     int fps = settings.value(QStringLiteral("recordingFps"), DefaultGifFps).toInt();
     if (!settings.contains(QLatin1String(GifPresetKey)) && settings.contains(QStringLiteral("recordingFps"))
         && fps == LegacyDefaultGifFps && maxSide == DefaultGifMaxSide) {
-        applyGifQualityPreset(settings, RecordingQualityPreset::Balanced);
+        settings.setValue(QLatin1String(GifPresetKey), recordingQualityPresetKey(RecordingQualityPreset::Balanced));
+        settings.setValue("recordingFps", DefaultGifFps);
         return RecordingQualityPreset::Balanced;
     }
     return gifQualityPresetFor(maxSide, fps);
@@ -176,7 +177,9 @@ RecordingQualityPreset loadVideoQualityPreset(QSettings &settings)
         && (settings.contains(QStringLiteral("videoRecordingCrf"))
             || settings.contains(QStringLiteral("videoRecordingFps")))
         && crf == DefaultVideoCrf && fps > 0 && fps <= DefaultVideoFps) {
-        applyVideoQualityPreset(settings, RecordingQualityPreset::Balanced);
+        settings.setValue(QLatin1String(VideoPresetKey), recordingQualityPresetKey(RecordingQualityPreset::Balanced));
+        settings.setValue("videoRecordingFps", DefaultVideoFps);
+        settings.setValue("videoRecordingCrf", DefaultVideoCrf);
         return RecordingQualityPreset::Balanced;
     }
     return videoQualityPresetFor(crf, fps);
@@ -197,24 +200,62 @@ int videoCrfFromQualitySlider(int sliderValue)
     return MinVideoCrf + MaxVideoCrf - qBound(MinVideoCrf, sliderValue, MaxVideoCrf);
 }
 
+std::optional<GifQualityValues> savedCustomGif(const QSettings &settings)
+{
+    const int side = settings.value("customGif/maxSide").toInt();
+    const int fps = settings.value("customGif/fps").toInt();
+    if (side < MinGifMaxSide || side > MaxGifMaxSide || fps < 1 || fps > gifRecordingFpsLimit())
+        return std::nullopt;
+    return GifQualityValues{side, fps};
+}
+
+std::optional<VideoQualityValues> savedCustomVideo(const QSettings &settings)
+{
+    const int crf = settings.value("customVideo/crf").toInt();
+    const int fps = settings.value("customVideo/fps").toInt();
+    if (crf < MinVideoCrf || crf > MaxVideoCrf || fps < 1 || fps > videoRecordingFpsLimit())
+        return std::nullopt;
+    return VideoQualityValues{crf, fps};
+}
+
+void rememberCustomGif(QSettings &settings, GifQualityValues values)
+{
+    settings.setValue("customGif/maxSide", values.maxSide);
+    settings.setValue("customGif/fps", values.fps);
+}
+
+void rememberCustomVideo(QSettings &settings, VideoQualityValues values)
+{
+    settings.setValue("customVideo/crf", values.crf);
+    settings.setValue("customVideo/fps", values.fps);
+}
+
 void applyGifQualityPreset(QSettings &settings, RecordingQualityPreset preset)
 {
+    const bool custom = loadGifQualityPreset(settings) == RecordingQualityPreset::Custom;
+    const GifQualityValues current{settings.value("recordingMaxSide", DefaultGifMaxSide).toInt(),
+                                   settings.value("recordingFps", DefaultGifFps).toInt()};
+    if (custom)
+        rememberCustomGif(settings, current);
+    const auto values = preset == RecordingQualityPreset::Custom
+        ? savedCustomGif(settings).value_or(current) : gifQualityValues(preset);
     settings.setValue(QLatin1String(GifPresetKey), recordingQualityPresetKey(preset));
-    if (preset == RecordingQualityPreset::Custom)
-        return;
-    const GifQualityValues values = gifQualityValues(preset);
-    settings.setValue(QStringLiteral("recordingMaxSide"), values.maxSide);
-    settings.setValue(QStringLiteral("recordingFps"), values.fps);
+    settings.setValue("recordingMaxSide", values.maxSide);
+    settings.setValue("recordingFps", values.fps);
 }
 
 void applyVideoQualityPreset(QSettings &settings, RecordingQualityPreset preset)
 {
+    const bool custom = loadVideoQualityPreset(settings) == RecordingQualityPreset::Custom;
+    const VideoQualityValues current{settings.value("videoRecordingCrf", DefaultVideoCrf).toInt(),
+                                     settings.value("videoRecordingFps", DefaultVideoFps).toInt()};
+    if (custom)
+        rememberCustomVideo(settings, current);
+    const auto values = preset == RecordingQualityPreset::Custom
+        ? savedCustomVideo(settings).value_or(current) : videoQualityValues(preset);
     settings.setValue(QLatin1String(VideoPresetKey), recordingQualityPresetKey(preset));
-    if (preset == RecordingQualityPreset::Custom)
-        return;
-    const VideoQualityValues values = videoQualityValues(preset);
-    settings.setValue(QStringLiteral("videoRecordingCrf"), values.crf);
-    settings.setValue(QStringLiteral("videoRecordingFps"), values.fps);
+    settings.setValue("videoRecordingCrf", values.crf);
+    settings.setValue("videoRecordingFps", values.fps);
 }
 
 EffectiveRecordingAudio effectiveRecordingAudio(bool desktopEnabled, int desktopVolume,

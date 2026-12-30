@@ -7,6 +7,8 @@
 #include "../core/VisualSearch.h"
 #include "../capture/CaptureInteractionPolicy.h"
 #include <QColorDialog>
+#include <QMenu>
+#include <QPointer>
 #include <QSlider>
 #include <QLabel>
 #include <QFrame>
@@ -24,6 +26,22 @@ namespace {
 // Group bars: padding around the buttons and the gap between two bars.
 constexpr int GroupPadding = 6;
 constexpr int GroupGap = 8;
+const QString RecentColorsKey = QStringLiteral("annotationRecentColors");
+constexpr int RecentColorsLimit = 5;
+
+QStringList recentColors(const QSettings &settings)
+{
+    QStringList result;
+    for (const auto &value : settings.value(RecentColorsKey).toStringList()) {
+        const QColor color(value);
+        if (color.isValid() && !result.contains(color.name()))
+            result.append(color.name());
+        if (result.size() == RecentColorsLimit)
+            break;
+    }
+    return result;
+}
+
 QStringList defaultAnnotationTools()
 {
     return {"Pen","Arrow","Line","Rectangle","Circle","Text","Highlighter","SemiRect","Blur","Pixelate","Counter","Eraser"};
@@ -256,6 +274,20 @@ void AnnotationToolbar::setColor(const QColor &color)
     m_currentColor = color;
     if (m_colorButton)
         m_colorButton->setStyleSheet(colorButtonStyle(color));
+}
+
+// Restoring a tool or opening an existing label calls setColor() only.
+void AnnotationToolbar::chooseColor(const QColor &color)
+{
+    if (!color.isValid())
+        return;
+    setColor(color);
+    QSettings settings("EShot", "EShot");
+    auto colors = recentColors(settings);
+    colors.removeAll(color.name());
+    colors.prepend(color.name());
+    settings.setValue(RecentColorsKey, colors.mid(0, RecentColorsLimit));
+    emit colorChanged(color);
 }
 
 QWidget* AnnotationToolbar::createSeparator()
@@ -707,6 +739,34 @@ QPushButton* AnnotationToolbar::createColorButton(const QColor &color)
     btn->setFixedSize(34, 34);
     btn->setProperty("eshotColorButton", true);
     btn->setStyleSheet(colorButtonStyle(color));
+    // A right press must not propagate to the canvas and clear the selection.
+    btn->setAttribute(Qt::WA_NoMousePropagation);
+    btn->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(btn, &QPushButton::customContextMenuRequested, this, [this, btn](const QPoint &pos) {
+        QMenu menu(btn);
+        const auto colors = recentColors(QSettings("EShot", "EShot"));
+        if (colors.isEmpty())
+            menu.addAction(TranslationManager::tr("noRecentColors"))->setEnabled(false);
+        for (const QString &hex : colors) {
+            QPixmap chip(18, 18);
+            chip.fill(QColor(hex));
+            QPainter painter(&chip);
+            painter.setPen(QColor(128, 128, 128, 150));
+            painter.drawRect(chip.rect().adjusted(0, 0, -1, -1));
+            painter.end();
+            QAction *action = menu.addAction(QIcon(chip), hex.toUpper());
+            action->setIconVisibleInMenu(true);
+            action->setData(QColor(hex));
+        }
+        QPointer<QWidget> grabber = QWidget::keyboardGrabber();
+        if (grabber)
+            grabber->releaseKeyboard();
+        QAction *chosen = menu.exec(btn->mapToGlobal(pos));
+        if (grabber && grabber->isVisible())
+            grabber->grabKeyboard();
+        if (chosen && isVisible())
+            chooseColor(chosen->data().value<QColor>());
+    });
     connect(btn, &QPushButton::clicked, this, &AnnotationToolbar::onColorButtonClicked);
     return btn;
 }
@@ -770,14 +830,8 @@ void AnnotationToolbar::onColorButtonClicked()
     // A capture keyboard grab would keep typing out of the hex colour field.
     if (QWidget *grabber = QWidget::keyboardGrabber())
         grabber->releaseKeyboard();
-    if (dlg.exec() == QDialog::Accepted) {
-        QColor c = dlg.selectedColor();
-        if (c.isValid()) {
-            m_currentColor = c;
-            m_colorButton->setStyleSheet(colorButtonStyle(c));
-            emit colorChanged(c);
-        }
-    }
+    if (dlg.exec() == QDialog::Accepted)
+        chooseColor(dlg.selectedColor());
 
     emit modalDialogClosed();
 }

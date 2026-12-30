@@ -271,41 +271,23 @@ HotkeyManager::HotkeyManager(QObject *parent) : QObject(parent)
         }
     }
 
-    m_instantCaptureModifiers = static_cast<UINT>(s.value("instantCaptureHotkeyModifiers", 0).toUInt());
-    m_instantCaptureVirtualKey = static_cast<UINT>(s.value("instantCaptureHotkeyVKey", 0).toUInt());
-    m_gifCaptureModifiers = static_cast<UINT>(s.value("gifCaptureHotkeyModifiers", 0).toUInt());
-    m_gifCaptureVirtualKey = static_cast<UINT>(s.value("gifCaptureHotkeyVKey", 0).toUInt());
-    m_videoCaptureModifiers = static_cast<UINT>(s.value("videoCaptureHotkeyModifiers", 0).toUInt());
-    m_videoCaptureVirtualKey = static_cast<UINT>(s.value("videoCaptureHotkeyVKey", 0).toUInt());
+    const auto registerStored = [this, &s](int id, const QString &prefix, UINT mod = 0, UINT key = 0) {
+        const UINT modifiers = s.value(prefix + "HotkeyModifiers", mod).toUInt();
+        const UINT virtualKey = s.value(prefix + "HotkeyVKey", key).toUInt();
+        if (!registerHotkey(id, modifiers, virtualKey))
+            recordFailure(id, modifiers, virtualKey);
+    };
+    registerStored(HOTKEY_INSTANT_CAPTURE, QStringLiteral("instantCapture"));
+    registerStored(HOTKEY_GIF_CAPTURE, QStringLiteral("gifCapture"));
+    registerStored(HOTKEY_VIDEO_CAPTURE, QStringLiteral("videoCapture"));
 #ifdef Q_OS_WIN
-    m_windowCaptureModifiers = static_cast<UINT>(s.value("windowCaptureHotkeyModifiers", MOD_SHIFT).toUInt());
-    m_windowCaptureVirtualKey = static_cast<UINT>(s.value("windowCaptureHotkeyVKey", VK_SNAPSHOT).toUInt());
+    registerStored(HOTKEY_WINDOW_CAPTURE, QStringLiteral("windowCapture"), MOD_SHIFT, VK_SNAPSHOT);
 #else
-    // KDE Plasma: no default key, Spectacle already owns Shift+Print and
-    // Meta+Print. Other desktops have no window capture.
-    if (windowCaptureSupported()) {
-        m_windowCaptureModifiers = static_cast<UINT>(s.value("windowCaptureHotkeyModifiers", 0).toUInt());
-        m_windowCaptureVirtualKey = static_cast<UINT>(s.value("windowCaptureHotkeyVKey", 0).toUInt());
-    }
+    if (windowCaptureSupported())
+        registerStored(HOTKEY_WINDOW_CAPTURE, QStringLiteral("windowCapture"));
 #endif
-    if (!registerHotkey(HOTKEY_INSTANT_CAPTURE, m_instantCaptureModifiers, m_instantCaptureVirtualKey))
-        recordFailure(HOTKEY_INSTANT_CAPTURE, m_instantCaptureModifiers, m_instantCaptureVirtualKey);
-    if (!registerHotkey(HOTKEY_GIF_CAPTURE, m_gifCaptureModifiers, m_gifCaptureVirtualKey))
-        recordFailure(HOTKEY_GIF_CAPTURE, m_gifCaptureModifiers, m_gifCaptureVirtualKey);
-    if (!registerHotkey(HOTKEY_VIDEO_CAPTURE, m_videoCaptureModifiers, m_videoCaptureVirtualKey))
-        recordFailure(HOTKEY_VIDEO_CAPTURE, m_videoCaptureModifiers, m_videoCaptureVirtualKey);
-    if (!registerHotkey(HOTKEY_WINDOW_CAPTURE, m_windowCaptureModifiers, m_windowCaptureVirtualKey)) {
-        qWarning() << "[HotkeyManager] Window capture hotkey could not be registered";
-        recordFailure(HOTKEY_WINDOW_CAPTURE, m_windowCaptureModifiers, m_windowCaptureVirtualKey);
-    }
-    m_screenCaptureModifiers = static_cast<UINT>(s.value("screenCaptureHotkeyModifiers", 0).toUInt());
-    m_screenCaptureVirtualKey = static_cast<UINT>(s.value("screenCaptureHotkeyVKey", 0).toUInt());
-    if (!registerHotkey(HOTKEY_SCREEN_CAPTURE, m_screenCaptureModifiers, m_screenCaptureVirtualKey))
-        recordFailure(HOTKEY_SCREEN_CAPTURE, m_screenCaptureModifiers, m_screenCaptureVirtualKey);
-    m_lastRegionModifiers = static_cast<UINT>(s.value("lastRegionHotkeyModifiers", 0).toUInt());
-    m_lastRegionVirtualKey = static_cast<UINT>(s.value("lastRegionHotkeyVKey", 0).toUInt());
-    if (!registerHotkey(HOTKEY_LAST_REGION_CAPTURE, m_lastRegionModifiers, m_lastRegionVirtualKey))
-        recordFailure(HOTKEY_LAST_REGION_CAPTURE, m_lastRegionModifiers, m_lastRegionVirtualKey);
+    registerStored(HOTKEY_SCREEN_CAPTURE, QStringLiteral("screenCapture"));
+    registerStored(HOTKEY_LAST_REGION_CAPTURE, QStringLiteral("lastRegion"));
 }
 
 QList<HotkeyBinding> HotkeyManager::recordingHotkeyBindings() const
@@ -738,122 +720,67 @@ bool HotkeyManager::reRegisterCaptureHotkey(UINT modifiers, UINT virtualKey)
     return false;
 }
 
-bool HotkeyManager::reRegisterOptionalHotkey(int id, UINT modifiers, UINT virtualKey)
+QString HotkeyManager::applyHotkeyChanges(const QList<HotkeyBinding> &changes)
 {
-    UINT &currentModifiers = id == HOTKEY_LAST_REGION_CAPTURE ? m_lastRegionModifiers : m_screenCaptureModifiers;
-    UINT &currentVirtualKey = id == HOTKEY_LAST_REGION_CAPTURE ? m_lastRegionVirtualKey : m_screenCaptureVirtualKey;
-    if (modifiers == currentModifiers && virtualKey == currentVirtualKey
-        && !m_failedHotkeys.contains(id)) {
-        return true;
+    QList<HotkeyBinding> previous;
+    QList<HotkeyBinding> pending;
+    const auto failures = m_failedHotkeys;
+    for (const auto &binding : changes) {
+        if (binding.id == HOTKEY_WINDOW_CAPTURE && !windowCaptureSupported())
+            continue;
+        const auto it = m_registeredHotkeyDefs.constFind(binding.id);
+        if (it != m_registeredHotkeyDefs.cend()) {
+            if (it->first == binding.modifiers && it->second == binding.virtualKey
+                && !m_failedHotkeys.contains(binding.id))
+                continue;
+            previous.append({binding.id, it->first, it->second});
+        }
+        pending.append(binding);
     }
-    const UINT oldModifiers = currentModifiers;
-    const UINT oldVirtualKey = currentVirtualKey;
-    unregisterHotkey(id);
-    if (registerHotkey(id, modifiers, virtualKey)) {
-        currentModifiers = modifiers;
-        currentVirtualKey = virtualKey;
-        return true;
+    if (pending.isEmpty())
+        return {};
+    const auto rejected = replaceHotkeys(pending,
+        [this](int id) { unregisterHotkey(id); },
+        [this](const HotkeyBinding &b) { return registerHotkey(b.id, b.modifiers, b.virtualKey); },
+        [&]() {
+            restoreHotkeys(previous);
+            // Restoring a working fallback must not hide the original failure.
+            for (auto it = failures.cbegin(); it != failures.cend(); ++it)
+                m_failedHotkeys.insert(it.key(), it.value());
+        });
+    if (rejected.id) {
+        const QString key = shortcutText(rejected.modifiers, rejected.virtualKey);
+        return key.isEmpty() ? QStringLiteral("VK %1").arg(rejected.virtualKey) : key;
     }
-    if (!registerHotkey(id, oldModifiers, oldVirtualKey))
-        recordFailure(id, oldModifiers, oldVirtualKey);
-    return false;
-}
 
-bool HotkeyManager::reRegisterRecordingHotkeys(UINT pauseModifiers, UINT pauseVirtualKey,
-                                               UINT stopModifiers, UINT stopVirtualKey,
-                                               UINT cancelModifiers, UINT cancelVirtualKey)
-{
-    const UINT oldPauseModifiers = m_recordingPauseModifiers;
-    const UINT oldPauseVirtualKey = m_recordingPauseVirtualKey;
-    const UINT oldStopModifiers = m_recordingStopModifiers;
-    const UINT oldStopVirtualKey = m_recordingStopVirtualKey;
-    const UINT oldCancelModifiers = m_recordingCancelModifiers;
-    const UINT oldCancelVirtualKey = m_recordingCancelVirtualKey;
-
-    unregisterHotkey(HOTKEY_RECORDING_PAUSE);
-    unregisterHotkey(HOTKEY_RECORDING_STOP);
-    unregisterHotkey(HOTKEY_RECORDING_CANCEL);
-
-    bool ok = true;
-    ok = registerHotkey(HOTKEY_RECORDING_PAUSE, pauseModifiers, pauseVirtualKey) && ok;
-    ok = registerHotkey(HOTKEY_RECORDING_STOP, stopModifiers, stopVirtualKey) && ok;
-    ok = registerHotkey(HOTKEY_RECORDING_CANCEL, cancelModifiers, cancelVirtualKey) && ok;
-
-    if (ok) {
-        m_recordingPauseModifiers = pauseModifiers;
-        m_recordingPauseVirtualKey = pauseVirtualKey;
-        m_recordingStopModifiers = stopModifiers;
-        m_recordingStopVirtualKey = stopVirtualKey;
-        m_recordingCancelModifiers = cancelModifiers;
-        m_recordingCancelVirtualKey = cancelVirtualKey;
-    } else {
-        unregisterHotkey(HOTKEY_RECORDING_PAUSE);
-        unregisterHotkey(HOTKEY_RECORDING_STOP);
-        unregisterHotkey(HOTKEY_RECORDING_CANCEL);
-        restoreHotkeys({{HOTKEY_RECORDING_PAUSE, oldPauseModifiers, oldPauseVirtualKey},
-                        {HOTKEY_RECORDING_STOP, oldStopModifiers, oldStopVirtualKey},
-                        {HOTKEY_RECORDING_CANCEL, oldCancelModifiers, oldCancelVirtualKey}});
+    // Keep the configured keys for registrations that can be inactive at rest.
+    for (const auto &b : pending) {
+        switch (b.id) {
+        case HOTKEY_CAPTURE:
+            m_captureModifiers = b.modifiers;
+            m_captureVirtualKey = b.virtualKey;
+            break;
+        case HOTKEY_RECORDING_PAUSE:
+            m_recordingPauseModifiers = b.modifiers;
+            m_recordingPauseVirtualKey = b.virtualKey;
+            break;
+        case HOTKEY_RECORDING_STOP:
+            m_recordingStopModifiers = b.modifiers;
+            m_recordingStopVirtualKey = b.virtualKey;
+            break;
+        case HOTKEY_RECORDING_CANCEL:
+            m_recordingCancelModifiers = b.modifiers;
+            m_recordingCancelVirtualKey = b.virtualKey;
+            break;
+        }
     }
-    // While no recording runs the registration above only checked that the
-    // keys are free; release them again.
     releaseIdleRecordingHotkeys();
-    return ok;
-}
-
-bool HotkeyManager::reRegisterActionHotkeys(UINT instantModifiers, UINT instantVirtualKey,
-                                            UINT gifModifiers, UINT gifVirtualKey,
-                                            UINT videoModifiers, UINT videoVirtualKey,
-                                            UINT windowModifiers, UINT windowVirtualKey)
-{
-    if (!windowCaptureSupported()) {
-        windowModifiers = 0;
-        windowVirtualKey = 0;
-    }
-    const UINT oldInstantModifiers = m_instantCaptureModifiers;
-    const UINT oldInstantVirtualKey = m_instantCaptureVirtualKey;
-    const UINT oldGifModifiers = m_gifCaptureModifiers;
-    const UINT oldGifVirtualKey = m_gifCaptureVirtualKey;
-    const UINT oldVideoModifiers = m_videoCaptureModifiers;
-    const UINT oldVideoVirtualKey = m_videoCaptureVirtualKey;
-    const UINT oldWindowModifiers = m_windowCaptureModifiers;
-    const UINT oldWindowVirtualKey = m_windowCaptureVirtualKey;
-
-    unregisterHotkey(HOTKEY_INSTANT_CAPTURE);
-    unregisterHotkey(HOTKEY_GIF_CAPTURE);
-    unregisterHotkey(HOTKEY_VIDEO_CAPTURE);
-    unregisterHotkey(HOTKEY_WINDOW_CAPTURE);
-
-    bool ok = true;
-    ok = registerHotkey(HOTKEY_INSTANT_CAPTURE, instantModifiers, instantVirtualKey) && ok;
-    ok = registerHotkey(HOTKEY_GIF_CAPTURE, gifModifiers, gifVirtualKey) && ok;
-    ok = registerHotkey(HOTKEY_VIDEO_CAPTURE, videoModifiers, videoVirtualKey) && ok;
-    ok = registerHotkey(HOTKEY_WINDOW_CAPTURE, windowModifiers, windowVirtualKey) && ok;
-
-    if (ok) {
-        m_instantCaptureModifiers = instantModifiers;
-        m_instantCaptureVirtualKey = instantVirtualKey;
-        m_gifCaptureModifiers = gifModifiers;
-        m_gifCaptureVirtualKey = gifVirtualKey;
-        m_videoCaptureModifiers = videoModifiers;
-        m_videoCaptureVirtualKey = videoVirtualKey;
-        m_windowCaptureModifiers = windowModifiers;
-        m_windowCaptureVirtualKey = windowVirtualKey;
-    } else {
-        unregisterHotkey(HOTKEY_INSTANT_CAPTURE);
-        unregisterHotkey(HOTKEY_GIF_CAPTURE);
-        unregisterHotkey(HOTKEY_VIDEO_CAPTURE);
-        unregisterHotkey(HOTKEY_WINDOW_CAPTURE);
-        restoreHotkeys({{HOTKEY_INSTANT_CAPTURE, oldInstantModifiers, oldInstantVirtualKey},
-                        {HOTKEY_GIF_CAPTURE, oldGifModifiers, oldGifVirtualKey},
-                        {HOTKEY_VIDEO_CAPTURE, oldVideoModifiers, oldVideoVirtualKey},
-                        {HOTKEY_WINDOW_CAPTURE, oldWindowModifiers, oldWindowVirtualKey}});
-    }
-    return ok;
+    return {};
 }
 
 void HotkeyManager::restoreHotkeys(const QList<HotkeyBinding> &previous)
 {
-    // Called after a refused reRegister*(): the caller reports the rejected
+    // After a refused change, the caller reports the rejected
     // keys, but previously working keys that cannot come back are new.
     QList<int> lost;
     for (const HotkeyBinding &hotkey : previous) {

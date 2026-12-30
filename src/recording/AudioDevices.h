@@ -20,10 +20,10 @@ struct DshowAudioDevice {
 
 // Setting value for the platform's default desktop (loopback) audio source.
 QString defaultDesktopAudioDevice();
-// Microphones as (display name, device id) pairs. On Windows these are the
-// DirectShow capture devices from the device cache (empty until it is warm);
-// the id is the friendly name DirectShow accepts.
-QList<QPair<QString, QString>> microphoneAudioDevices();
+using MicrophoneList = QList<QPair<QString, QString>>;
+// Delivered on the caller's thread, only while context is alive.
+void requestMicrophoneDevices(const QString &ffmpegPath, QObject *context,
+                              const std::function<void(const MicrophoneList &)> &callback);
 
 // Audio device names in the output of the dshow device listing.
 QStringList parseDshowAudioDevices(const QString &listDevicesOutput);
@@ -47,20 +47,24 @@ int resolveDshowAudioDevice(const QList<DshowAudioDevice> &devices, const QStrin
 // Name to pass after `audio=` for a resolved device.
 QString dshowAudioInputName(const DshowAudioDevice &device);
 
-// DirectShow enumeration runs ffmpeg and can take seconds, so it is cached and
-// refreshed on a worker thread. These do nothing useful outside Windows.
-// Starts a background refresh unless one is running (or, with onlyIfMissing,
-// unless a list is already cached).
-void refreshDshowAudioDevices(const QString &ffmpegPath, bool onlyIfMissing = false);
-// Calls `callback` on the GUI thread with the device list: right away when a
-// list is cached (and a refresh is started), otherwise once enumeration
-// finishes. Dropped when `context` is destroyed first.
+// The UI receives a cached list when available, then the refreshed list.
 void requestDshowAudioDevices(const QString &ffmpegPath, QObject *context,
                               const std::function<void(const QList<DshowAudioDevice> &)> &callback);
-// The cached list; when there is none yet, waits up to `waitMs` for the
-// enumeration to finish.
-QList<DshowAudioDevice> cachedDshowAudioDevices(const QString &ffmpegPath, int waitMs);
-// Friendly name of the Windows default capture (console) endpoint.
-QString windowsDefaultCaptureDeviceName();
+
+// Recording needs just one result. Failed pactl discovery is distinct from
+// a successful scan with no microphone (use the configured input unverified).
+struct RecordingAudioDevices {
+#ifdef Q_OS_WIN
+    QList<DshowAudioDevice> dshow;
+    QString defaultCaptureName;
+#else
+    MicrophoneList microphones;
+    bool discoveryOk = false;
+#endif
+};
+
+void requestRecordingAudioDevices(const QString &ffmpegPath, bool needDefaultCapture,
+                                  QObject *context,
+                                  const std::function<void(const RecordingAudioDevices &)> &callback);
 
 #endif
