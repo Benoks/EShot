@@ -9,6 +9,7 @@
 #include <QPointer>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QSharedPointer>
 #include <QThreadPool>
 
 #include <utility>
@@ -79,12 +80,13 @@ void scanAsync(QObject *context, Worker worker, Callback callback, const QString
         watcher->deleteLater();
         callback(watcher->result());
     });
-    QPromise<Result> promise;
-    promise.start();
-    watcher->setFuture(promise.future());
-    QThreadPool::globalInstance()->start([promise = std::move(promise), worker]() mutable {
-        promise.addResult(worker());
-        promise.finish();
+    // Qt 6.2 takes a copyable std::function, but QPromise is move-only.
+    const auto promise = QSharedPointer<QPromise<Result>>::create();
+    promise->start();
+    watcher->setFuture(promise->future());
+    QThreadPool::globalInstance()->start([promise, worker]() {
+        promise->addResult(worker());
+        promise->finish();
     });
 }
 

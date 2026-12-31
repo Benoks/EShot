@@ -7,7 +7,7 @@
 #define RepoRoot       AddBackslash(SourcePath) + "..\.."
 
 #define MyAppName      "EShot"
-#define MyAppVersion   "5.1.0"
+#define MyAppVersion   "5.1.1"
 #define MyAppPublisher "EShot"
 #define MyAppURL       "https://github.com/Benoks/EShot"
 #define MyAppExeName   "EShot.exe"
