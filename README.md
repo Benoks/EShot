@@ -172,6 +172,10 @@ For the AUR package and the `.tar.gz` archive, files owned by the package manage
 - The optional dependency setup uses the PackageKit session installer when the desktop provides it, then falls back to the native pacman, apt or dnf workflow. On Fedora, packages the enabled repositories do not provide (such as RPM Fusion packages) are skipped instead of failing the whole install.
 - Fedora: the setup installs `ffmpeg-free` and the GStreamer plugins from Fedora's own repositories. MP4 recording needs `x264enc` from RPM Fusion's `gstreamer1-plugins-ugly`; enable [RPM Fusion](https://rpmfusion.org/Configuration) (free and nonfree) before running the setup, or install that package afterwards.
 
+## Privacy
+
+Capture, recording and OCR run locally. Upload and visual search can make the selected image public. The [privacy policy](PRIVACY.md) explains which services receive data, what EShot stores locally and how to remove it.
+
 ## Visual search
 
 Choose **Google Lens** or **Yandex Images** in Settings. EShot uploads only the selected region to a temporary public host, Uguu or, if that fails, TmpFiles.org. EShot sends the public URL to the search provider without using your upload account.
